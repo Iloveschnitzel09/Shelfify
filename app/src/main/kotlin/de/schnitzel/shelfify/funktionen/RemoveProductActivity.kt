@@ -8,6 +8,7 @@ import android.widget.EditText
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.widget.doAfterTextChanged
 import androidx.lifecycle.lifecycleScope
 import de.schnitzel.shelfify.R
 import de.schnitzel.shelfify.api.ApiClient
@@ -18,6 +19,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.FormBody
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
 
 class RemoveProductActivity : AppCompatActivity() {
@@ -25,18 +27,25 @@ class RemoveProductActivity : AppCompatActivity() {
     private lateinit var editTextEan: EditText
     private lateinit var editTextName: EditText
     private lateinit var editTextQuantity: EditText
+    private lateinit var buttonScan: Button
     private lateinit var buttonRemove: Button
 
     private val client = ApiClient.client
 
+    // Wird bei jeder EAN-Änderung und jeder neuen Abfrage erhöht, damit nur die aktuelle Antwort zählt
+    private var lookupGeneration = 0
+
     private val barcodeLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             if (result.resultCode == RESULT_OK) {
-                val ean = result.data?.getStringExtra("ean")
+                val ean = result.data?.getStringExtra("ean")?.trim()
                 if (!ean.isNullOrEmpty()) {
                     editTextEan.setText(ean)
                     lookupProductName(ean)
                 }
+            } else {
+                // "Manuell eingeben" im Scanner (oder Zurück): direkt ins EAN-Feld
+                editTextEan.requestFocus()
             }
         }
 
@@ -56,6 +65,7 @@ class RemoveProductActivity : AppCompatActivity() {
         editTextEan = findViewById(R.id.etEan)
         editTextName = findViewById(R.id.etName)
         editTextQuantity = findViewById(R.id.etQuantity)
+        buttonScan = findViewById(R.id.btnScan)
         buttonRemove = findViewById(R.id.btnCheckEan)
 
         // Der Name wird nur angezeigt, nicht bearbeitet
@@ -63,11 +73,18 @@ class RemoveProductActivity : AppCompatActivity() {
     }
 
     private fun setupListeners() {
-        editTextEan.setOnClickListener { openScanner() }
+        // Das EAN-Feld ist zum Tippen da, gescannt wird über den eigenen Button
+        buttonScan.setOnClickListener { openScanner() }
+
+        // Ändert sich die EAN, gehört der angezeigte Name nicht mehr dazu
+        editTextEan.doAfterTextChanged {
+            lookupGeneration++
+            editTextName.text.clear()
+        }
 
         buttonRemove.setOnClickListener {
             val ean = editTextEan.text.toString().trim()
-            if (ean.isEmpty()) {
+            if (ean.isEmpty() || !ean.all { it in '0'..'9' }) {
                 toast("Bitte EAN eingeben")
                 return@setOnClickListener
             }
@@ -102,10 +119,16 @@ class RemoveProductActivity : AppCompatActivity() {
     }
 
     private fun lookupProductName(ean: String) {
+        val generation = ++lookupGeneration
         val accessToken = prefs.getString("accessToken", "")
 
+        val url = "$BASE_URL/lookupProductName?ean=$ean".toHttpUrl()
+            .newBuilder()
+            .addQueryParameter("ean", ean)
+            .build()
+
         val request = Request.Builder()
-            .url("$BASE_URL/lookupProductName?ean=$ean")
+            .url(url)
             .addHeader("Authorization", "Bearer $accessToken")
             .build()
 
@@ -116,6 +139,11 @@ class RemoveProductActivity : AppCompatActivity() {
                         Triple(response.isSuccessful, response.code, response.body?.string() ?: "")
                     }
                 }
+
+                // Veraltete Antwort verwerfen (EAN geändert oder neuere Abfrage gestartet)
+                if (generation != lookupGeneration ||
+                    ean != editTextEan.text.toString().trim()
+                ) return@launch
 
                 if (isSuccessful) {
                     editTextName.setText(bodyString)

@@ -1,6 +1,7 @@
 package de.schnitzel.shelfify.api
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.app.Application
 import android.content.Context
 import android.content.Intent
@@ -29,6 +30,10 @@ import kotlin.time.Duration.Companion.milliseconds
  * den NoConnectionActivity-Screen, wenn der Server nicht erreichbar ist.
  * Entscheidend ist nur die Server-Antwort, nicht ob "Internet" da ist.
  *
+ * Lehnt der Server die gespeicherten Zugangsdaten ab, ist das kein Verbindungsproblem:
+ * Dann gibt es weder Sperrscreen noch Retries, sondern den Hinweis zur Wiederherstellung
+ * (siehe [showRecoveryPrompt]). Ein neues Konto wird dabei nie stillschweigend angelegt.
+ *
  * Auslöser für eine Prüfung:
  *  - fehlgeschlagene API-Requests (über ApiClient)
  *  - Verlust eines Netzwerks
@@ -55,6 +60,13 @@ object ConnectionGuard {
     private var periodicJob: Job? = null
     private var lastSuccessfulSync = 0L
 
+    // Zählt jedes Resume einer Activity, damit veraltete Prüfergebnisse erkannt werden
+    private var resumeCount = 0
+
+    private var credentialsRejected = false
+    private var recoveryDialog: AlertDialog? = null
+    private var recoveryDialogOwner: WeakReference<Activity>? = null
+
     /**
      * Zählt, wie oft die App nach einem Verbindungsverlust wieder verbunden wurde.
      * Activities vergleichen den Wert in onResume und laden ihre Daten neu, wenn er sich geändert hat.
@@ -73,17 +85,24 @@ object ConnectionGuard {
      * Synchronisiert mit dem Server. Läuft immer nur einmal gleichzeitig,
      * damit nicht zwei parallele Syncs jeweils einen neuen Account anlegen.
      */
-    suspend fun syncNow(): Boolean = syncMutex.withLock {
-        val ok = syncWithServer(app.getSharedPreferences("AppPrefs", Context.MODE_PRIVATE))
-        if (ok) lastSuccessfulSync = SystemClock.elapsedRealtime()
-        ok
+    suspend fun syncNow(): SyncResult = syncMutex.withLock {
+        val result = syncWithServer(app.getSharedPreferences("AppPrefs", Context.MODE_PRIVATE))
+        if (result == SyncResult.SUCCESS) {
+            lastSuccessfulSync = SystemClock.elapsedRealtime()
+            credentialsRejected = false
+        }
+        result
     }
 
     /** Wird vom Sperrscreen benutzt. Bei Erfolg laden die Activities ihre Daten neu. */
-    suspend fun retryFromLock(): Boolean {
-        val ok = syncNow()
-        if (ok) reconnectCount++
-        return ok
+    suspend fun retryFromLock(): SyncResult {
+        val result = syncNow()
+        when (result) {
+            SyncResult.SUCCESS -> reconnectCount++
+            SyncResult.CREDENTIALS_REJECTED -> onCredentialsRejected()
+            SyncResult.UNREACHABLE -> Unit
+        }
+        return result
     }
 
     /** Wird vom ApiClient bei jedem Verbindungsfehler aufgerufen (beliebiger Thread). */
@@ -103,11 +122,23 @@ object ConnectionGuard {
                 if (activity is NoConnectionActivity && lockActivity?.get() === activity) {
                     lockActivity = null
                 }
+                if (recoveryDialogOwner?.get() === activity) {
+                    recoveryDialog?.dismiss()
+                    recoveryDialog = null
+                    recoveryDialogOwner = null
+                }
             }
 
             override fun onActivityResumed(activity: Activity) {
                 resumedActivity = WeakReference(activity)
+                resumeCount++
                 if (activity is NoConnectionActivity) return
+
+                // Abgelehnte Zugangsdaten: nicht weiter prüfen, nur den Hinweis zeigen
+                if (credentialsRejected) {
+                    showRecoveryPrompt(activity)
+                    return
+                }
 
                 checkServer(respectThrottle = true)
                 startPeriodicCheck()
@@ -160,18 +191,37 @@ object ConnectionGuard {
 
     private fun checkServer(respectThrottle: Boolean) {
         // Solange der Sperrscreen offen ist, versucht er sich selbst erneut
-        if (checking || isLockShowing()) return
+        if (checking || credentialsRejected || isLockShowing()) return
+
+        // Gedrosselt wird erst nach einem erfolgreichen Sync: Die erste Prüfung läuft immer
         if (respectThrottle &&
+            lastSuccessfulSync != 0L &&
             SystemClock.elapsedRealtime() - lastSuccessfulSync < RESUME_THROTTLE_MS
         ) return
 
         checking = true
+        val startedAtResume = resumeCount
         scope.launch {
+            var superseded = false
             try {
-                if (!syncNow()) showLock()
+                when (syncNow()) {
+                    SyncResult.SUCCESS -> Unit
+                    SyncResult.CREDENTIALS_REJECTED -> onCredentialsRejected()
+                    SyncResult.UNREACHABLE -> {
+                        // Ist seit dem Start der Prüfung eine Activity neu im Vordergrund,
+                        // zählt das Ergebnis nicht: erst eine aktuelle Prüfung darf sperren
+                        if (startedAtResume == resumeCount) {
+                            showLock()
+                        } else {
+                            superseded = true
+                        }
+                    }
+                }
             } finally {
                 checking = false
             }
+
+            if (superseded) checkServer(respectThrottle = false)
         }
     }
 
@@ -191,5 +241,43 @@ object ConnectionGuard {
 
         lockRequestedAt = SystemClock.elapsedRealtime()
         activity.startActivity(Intent(activity, NoConnectionActivity::class.java))
+    }
+
+    private fun onCredentialsRejected() {
+        credentialsRejected = true
+        stopPeriodicCheck()
+
+        val activity = resumedActivity?.get() ?: return
+        // Der Sperrscreen schließt sich selbst, der Hinweis folgt beim nächsten Resume
+        if (activity is NoConnectionActivity) return
+
+        showRecoveryPrompt(activity)
+    }
+
+    /**
+     * Einstiegspunkt für die Kontowiederherstellung. Eine eigene Wiederherstellung
+     * gibt es noch nicht: Bis dahin bleibt es bei diesem Hinweis, der weder Retries
+     * auslöst noch ein neues Konto anlegt.
+     */
+    private fun showRecoveryPrompt(activity: Activity) {
+        if (activity.isFinishing || activity.isDestroyed) return
+        if (recoveryDialog?.isShowing == true && recoveryDialogOwner?.get() === activity) return
+        recoveryDialog?.dismiss()
+
+        recoveryDialogOwner = WeakReference(activity)
+        recoveryDialog = AlertDialog.Builder(activity)
+            .setTitle("Anmeldung nicht möglich")
+            .setMessage(
+                "Der Server hat deine gespeicherte Anmeldung abgelehnt. " +
+                    "Es wurde kein neues Konto angelegt."
+            )
+            .setCancelable(false)
+            .setPositiveButton("Erneut versuchen") { _, _ ->
+                credentialsRejected = false
+                checkServer(respectThrottle = false)
+                startPeriodicCheck()
+            }
+            .setNegativeButton("App beenden") { _, _ -> activity.finishAffinity() }
+            .show()
     }
 }

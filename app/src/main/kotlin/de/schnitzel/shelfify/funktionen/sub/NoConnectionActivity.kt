@@ -10,6 +10,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import de.schnitzel.shelfify.R
 import de.schnitzel.shelfify.api.ConnectionGuard
+import de.schnitzel.shelfify.api.SyncResult
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -71,19 +72,30 @@ class NoConnectionActivity : AppCompatActivity() {
             tvStatus.text = "Verbinde mit dem Server …"
         }
 
-        val ok = ConnectionGuard.retryFromLock()
-
-        busy = false
-        if (manual) {
-            progress.visibility = View.GONE
-            btnRetry.isEnabled = true
+        // Aufräumen auch dann, wenn der Retry abgebrochen wird (z. B. onStop) oder
+        // eine Exception auftritt. Die Cancellation läuft unverändert weiter nach oben.
+        val result = try {
+            ConnectionGuard.retryFromLock()
+        } finally {
+            busy = false
+            if (manual) {
+                progress.visibility = View.GONE
+                btnRetry.isEnabled = true
+            }
         }
 
-        if (ok) {
-            finish() // zurück in die Activity, die vorher offen war (lädt ihre Daten neu)
-        } else if (manual) {
-            tvStatus.text =
-                "Der Server ist nicht erreichbar.\nBitte Verbindung prüfen und erneut versuchen."
+        when (result) {
+            // zurück in die Activity, die vorher offen war (lädt ihre Daten neu)
+            SyncResult.SUCCESS -> finish()
+
+            // Der Server ist erreichbar, hat die Zugangsdaten aber abgelehnt: Der Sperrscreen
+            // hilft hier nicht, ConnectionGuard zeigt den Hinweis in der Activity darunter
+            SyncResult.CREDENTIALS_REJECTED -> finish()
+
+            SyncResult.UNREACHABLE -> if (manual) {
+                tvStatus.text =
+                    "Der Server ist nicht erreichbar.\nBitte Verbindung prüfen und erneut versuchen."
+            }
         }
     }
 

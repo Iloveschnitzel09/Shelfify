@@ -13,6 +13,7 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.isVisible
+import androidx.core.widget.doAfterTextChanged
 import androidx.lifecycle.lifecycleScope
 import de.schnitzel.shelfify.R
 import de.schnitzel.shelfify.api.ApiClient
@@ -23,6 +24,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.FormBody
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
 import java.util.Calendar
 import java.util.Locale
@@ -37,12 +39,16 @@ class AddProductActivity : AppCompatActivity() {
     private lateinit var buttonAddProduct: Button
 
     private var addEan = false
+
+    // EAN, für die Produktname und addEan gelten. null = noch nicht (oder nicht mehr) geprüft.
+    private var checkedEan: String? = null
+    private var lookupGeneration = 0
     private val client = ApiClient.client
 
     private val barcodeLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             if (result.resultCode == RESULT_OK && result.data != null) {
-                val ean = result.data?.getStringExtra("ean")
+                val ean = result.data?.getStringExtra("ean")?.trim()
 
                 if (!ean.isNullOrEmpty()) {
                     editTextEan.setText(ean)
@@ -79,12 +85,16 @@ class AddProductActivity : AppCompatActivity() {
     private fun setupListeners() {
         editTextDate.setOnClickListener { openCustomDatePicker() }
 
+        // Ändert sich die EAN, gilt das Ergebnis der letzten Prüfung nicht mehr
+        editTextEan.doAfterTextChanged { invalidateLookup() }
+
         btnCheckEan.setOnClickListener {
             val ean = editTextEan.text.toString().trim()
-            if (ean.isNotEmpty()) {
-                checkEan(ean)
-            } else {
-                toast("Bitte EAN eingeben")
+
+            when {
+                ean.isEmpty() -> toast("Bitte EAN eingeben")
+                !ean.all { it in '0'..'9' } -> toast("EAN darf nur Zahlen enthalten")
+                else -> checkEan(ean)
             }
         }
 
@@ -101,6 +111,11 @@ class AddProductActivity : AppCompatActivity() {
                 return@setOnClickListener
             }
 
+            if (ean != checkedEan) {
+                toast("Bitte die EAN zuerst prüfen")
+                return@setOnClickListener
+            }
+
             addNewProduct(ean, name, datum, addEan, quantity)
         }
     }
@@ -112,13 +127,24 @@ class AddProductActivity : AppCompatActivity() {
 
     private fun resetAndRestart() {
         editTextEan.text.clear()
-        editTextProductName.text.clear()
         editTextDate.text.clear()
         etQuantity.setText("1")
 
-        editTextProductName.isVisible = false
+        // Name leeren und ausblenden, addEan zurücksetzen: Hinzufügen geht erst nach
+        // einer Prüfung der neu eingegebenen EAN
+        invalidateLookup()
 
         startScannerOrFocus()
+    }
+
+    private fun invalidateLookup() {
+        lookupGeneration++
+        checkedEan = null
+        addEan = false
+
+        editTextProductName.text.clear()
+        editTextProductName.isEnabled = true
+        editTextProductName.isVisible = false
     }
 
     private fun openCustomDatePicker() {
@@ -185,8 +211,12 @@ class AddProductActivity : AppCompatActivity() {
     }
 
     private fun checkEan(ean: String) {
+        val generation = ++lookupGeneration
         val accessToken = prefs.getString("accessToken", "")
-        val url = "$BASE_URL/lookupProductName?ean=$ean"
+        val url = "$BASE_URL/lookupProductName".toHttpUrl()
+            .newBuilder()
+            .addQueryParameter("ean", ean)
+            .build()
 
         val request = Request.Builder()
             .url(url)
@@ -201,25 +231,33 @@ class AddProductActivity : AppCompatActivity() {
                     }
                 }
 
+                // Antwort verwerfen, wenn sich die EAN inzwischen geändert hat
+                // oder eine neuere Prüfung gestartet wurde
+                if (generation != lookupGeneration ||
+                    ean != editTextEan.text.toString().trim()
+                ) return@launch
+
                 editTextProductName.isVisible = true
 
                 if (isSuccessful) {
                     editTextProductName.setText(bodyString)
                     editTextProductName.isEnabled = false
+                    editTextProductName.isVisible = true
                     addEan = false
+                    checkedEan = ean
                     toast("Produktname gefunden")
-
-                } else {
+                } else if (code == 404) {
                     editTextProductName.text.clear()
                     editTextProductName.isEnabled = true
+                    editTextProductName.isVisible = true
                     addEan = true
-
+                    checkedEan = ean
+                    toast("Produktname nicht gefunden – bitte eintragen")
+                } else {
+                    invalidateLookup()
                     when (code) {
-                        404 -> toast("Produktname nicht gefunden – bitte eintragen")
-
                         502 -> toast("Netzwerkfehler")
-
-                        else -> toast("Fehler: $code")
+                        else -> toast("Unerwarteter Fehler: $code")
                     }
                 }
             } catch (e: Exception) {
@@ -237,6 +275,10 @@ class AddProductActivity : AppCompatActivity() {
         quantity: String
     ) {
         val accessToken = prefs.getString("accessToken", "")
+
+        // Doppeltes Absenden verhindern
+        buttonAddProduct.isEnabled = false
+
         lifecycleScope.launch {
             try {
                 if (add) {
@@ -267,7 +309,7 @@ class AddProductActivity : AppCompatActivity() {
 
                             else -> {
                                 toast("Unerwarteter EAN Fehler: $eanCode")
-                                Log.e("AddProduct", "Unerwarteter Fehler: $eanCode$accessToken")
+                                Log.e("AddProduct", "Unerwarteter /addEan-Fehler, Code: $eanCode")
                             }
                         }
                         return@launch
@@ -305,6 +347,8 @@ class AddProductActivity : AppCompatActivity() {
             } catch (e: Exception) {
                 Log.e("AddProduct", "Fehler beim Hinzufügen des Produkts", e)
                 toast("Fehler beim Hinzufügen")
+            } finally {
+                buttonAddProduct.isEnabled = true
             }
         }
     }

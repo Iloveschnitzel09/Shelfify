@@ -90,7 +90,7 @@ class ProductAdapter(private val productList: List<Products>) :
                     .setPositiveButton("Umbenennen") { _, _ ->
                         val newName = input.text.toString().trim()
                         if (newName.isNotEmpty() && newName != item.name) {
-                            renameProduct(item.name, newName, holder)
+                            renameProduct(item, newName, holder)
                         }
                     }
                     .setNegativeButton("Abbrechen", null)
@@ -117,7 +117,8 @@ class ProductAdapter(private val productList: List<Products>) :
         val sectionProduct: LinearLayout = itemView.findViewById(R.id.sectionProduct)
     }
 
-    private fun renameProduct(oldName: String, newName: String, holder: ViewHolder) {
+    private fun renameProduct(item: Products, newName: String, holder: ViewHolder) {
+        val oldName = item.name
         val ctx = holder.itemView.context
         // Die Activity ist der LifecycleOwner, der Request wird beim Schließen abgebrochen
         val scope = (ctx as? LifecycleOwner)?.lifecycleScope ?: return
@@ -143,7 +144,13 @@ class ProductAdapter(private val productList: List<Products>) :
                 when (responseCode) {
                     200 -> {
                         Toast.makeText(ctx, "Produkt erfolgreich umbenannt", Toast.LENGTH_SHORT).show()
-                        holder.tvProduktname.text = newName
+
+                        // Modell aktualisieren, nicht nur den Holder: Die Zeilen werden beim Scrollen
+                        // aus dem Modell neu gebunden. Der Server benennt das Produkt um, also
+                        // auch alle Zeilen mit demselben Namen (andere Ablaufdaten).
+                        productList.filter { it.name == oldName }.forEach { it.name = newName }
+                        holder.tvProduktname.text = item.name
+                        notifyItemRangeChanged(0, productList.size)
                     }
 
                     409 -> Toast.makeText(ctx, "Produktname oder EAN existiert bereits", Toast.LENGTH_SHORT).show()

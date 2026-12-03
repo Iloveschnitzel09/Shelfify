@@ -26,6 +26,11 @@ class ShowAllProductsActivity : AppCompatActivity() {
     private var loadedProducts: List<Products> = emptyList()
     private var loadedAtGeneration = -1
 
+    // true nur, solange eine Anfrage läuft (eine leere Liste heißt nicht "lädt noch")
+    private var loading = false
+    private var requestSequence = 0
+    private var loadFailed = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_show_all)
@@ -43,8 +48,18 @@ class ShowAllProductsActivity : AppCompatActivity() {
         btnSearch.setOnClickListener {
             val searchTerm = etSearch.text.toString().lowercase()
 
-            if (loadedProducts.isEmpty()) {
+            if (loading) {
                 toast("Produkte werden noch geladen, bitte warten!")
+                return@setOnClickListener
+            }
+
+            if (loadFailed) {
+                toast("Produkte konnten nicht geladen werden!")
+                return@setOnClickListener
+            }
+
+            if (loadedProducts.isEmpty()) {
+                toast("Keine Produkte vorhanden!")
                 return@setOnClickListener
             }
 
@@ -52,10 +67,11 @@ class ShowAllProductsActivity : AppCompatActivity() {
                 product.name.lowercase().contains(searchTerm)
             }
 
+            // Auch eine leere Trefferliste setzen, damit keine veralteten Ergebnisse stehen bleiben
+            recyclerView.adapter = ProductAdapter(filteredList)
+
             if (filteredList.isEmpty()) {
                 toast("Keine Produkte gefunden!")
-            } else {
-                recyclerView.adapter = ProductAdapter(filteredList)
             }
         }
     }
@@ -68,6 +84,9 @@ class ShowAllProductsActivity : AppCompatActivity() {
 
     private fun loadProducts() {
         loadedAtGeneration = ConnectionGuard.reconnectCount
+        val currentRequest = ++requestSequence
+        loading = true
+        loadFailed = false
 
         // Token jedes Mal frisch lesen, der Sync kann ihn inzwischen erneuert haben
         val accessToken = prefs.getString("accessToken", "")
@@ -78,10 +97,17 @@ class ShowAllProductsActivity : AppCompatActivity() {
 
         lifecycleScope.launch {
             val result = productRequest(request, ApiClient.client)
+            if (currentRequest != requestSequence) return@launch
+
+            loading = false
             if (result != null) {
                 loadedProducts = result
                 recyclerView.adapter = ProductAdapter(loadedProducts)
             } else {
+                loadFailed = true
+                loadedProducts = emptyList()
+                recyclerView.adapter = ProductAdapter(emptyList())
+                loadedAtGeneration = -1
                 toast("Fehler beim Laden der Produkte!")
             }
         }

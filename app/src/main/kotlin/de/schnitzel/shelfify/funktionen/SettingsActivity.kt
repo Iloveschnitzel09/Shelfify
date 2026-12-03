@@ -28,7 +28,8 @@ import com.google.gson.Gson
 import de.schnitzel.shelfify.R
 import de.schnitzel.shelfify.api.ApiClient
 import de.schnitzel.shelfify.api.ApiConfig.BASE_URL
-import de.schnitzel.shelfify.api.syncWithServer
+import de.schnitzel.shelfify.api.ConnectionGuard
+import de.schnitzel.shelfify.api.SyncResult
 import de.schnitzel.shelfify.prefs
 import de.schnitzel.shelfify.util.adapter.MemberAdapter
 import de.schnitzel.shelfify.util.disableButton
@@ -62,6 +63,9 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var btnDeleteData: Button
 
     private val client = ApiClient.client
+
+    // Nummeriert die Anfragen des Benachrichtigungs-Switches: nur die neueste darf die Anzeige ändern
+    private var notifyRequestId = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -133,7 +137,7 @@ class SettingsActivity : AppCompatActivity() {
 
         switchNotifications.setOnClickListener { _ ->
             if (prefs.getBoolean("verify", false)) {
-                setNotificationPreference(true)
+                setNotificationPreference(switchNotifications.isChecked)
                 prefs.edit { putBoolean("verify", true) }
             } else {
                 switchNotifications.isChecked = false
@@ -174,7 +178,6 @@ class SettingsActivity : AppCompatActivity() {
                 .setMessage("Bist du sicher, dass du die Datengruppe verlassen möchtest?")
                 .setPositiveButton("Ja") { _, _ ->
                     leaveGroup()
-                    showMembers()
                 }
                 .setNegativeButton("Abbrechen", null)
                 .show()
@@ -305,8 +308,9 @@ class SettingsActivity : AppCompatActivity() {
 
                 when (responseCode) {
                     200 -> {
+                        // Ohne gespeicherte Adresse nichts als verifiziert markieren
+                        val verifiedEmail = prefs.getString("pendingEmail", null)?.takeIf { it.isNotBlank() } ?: return@launch
                         toast("E-Mail erfolgreich verifiziert")
-                        val verifiedEmail = prefs.getString("pendingEmail", "null") ?: "null"
                         prefs.edit {
                             putString("email", verifiedEmail)
                             putBoolean("verify", true)
@@ -346,39 +350,50 @@ class SettingsActivity : AppCompatActivity() {
             .post(body)
             .build()
 
+        val requestId = ++notifyRequestId
+
         lifecycleScope.launch {
             try {
                 val responseCode = withContext(Dispatchers.IO) {
                     client.newCall(request).execute().use { response -> response.code }
                 }
 
+               val isLatest = requestId == notifyRequestId
+
                 when (responseCode) {
                     200 -> {
-                        prefs.edit { putBoolean("notify", notify) }
-                        toast("Benachrichtigungseinstellungen gespeichert")
-                    }
-
-                    401 -> {
-                        toast("Ungültige Anmeldedaten")
-                        switchNotifications.isChecked = !notify
-                    }
-
-                    502 -> {
-                        toast("Netzwerkfehler")
-                        switchNotifications.isChecked = !notify
+                        if (isLatest) {
+                            prefs.edit { putBoolean("notify", notify) }
+                            toast("Benachrichtigungseinstellungen gespeichert")
+                        }
                     }
 
                     else -> {
-                        toast("Fehler beim Speichern der Einstellungen (Code: $responseCode)")
-                        switchNotifications.isChecked = !notify
+                        if (isLatest) {
+                            toast(
+                                when (responseCode) {
+                                    401 -> "Ungültige Anmeldedaten"
+                                    502 -> "Netzwerkfehler"
+                                    else -> "Fehler beim Speichern der Einstellungen (Code: $responseCode)"
+                                }
+                            )
+                            restoreNotificationSwitch()
+                        }
                     }
-
                 }
             } catch (e: Exception) {
                 Log.e("SettingsActivity", e.stackTrace.contentToString())
-                toast("Netzwerkfehler")
+                if (requestId == notifyRequestId) {
+                    toast("Netzwerkfehler")
+                    restoreNotificationSwitch()
+                }
             }
         }
+    }
+
+    /** Zeigt wieder den zuletzt gespeicherten Wert an. */
+    private fun restoreNotificationSwitch() {
+        switchNotifications.isChecked = prefs.getBoolean("notify", false)
     }
 
     private fun inviteGroup(email: String) {
@@ -406,6 +421,8 @@ class SettingsActivity : AppCompatActivity() {
                     403 -> toast("Blockierter Benutzer!")
 
                     404 -> toast("Kein Nutzer mit der Email vorhanden")
+
+                    409 -> toast("Zu viele offene Einladungen, bitte warte kurz")
 
                     429 -> toast("Wurde schon eingeladen, bitte warte kurz")
 
@@ -437,11 +454,18 @@ class SettingsActivity : AppCompatActivity() {
                 }
 
                 when (responseCode) {
-                    200 -> toast("Beitritt erfolgreich!")
+                    200 -> {
+                        toast("Beitritt erfolgreich!")
+                        showMembers()
+                    }
 
                     401 -> toast("Token ungültig!")
 
                     403 -> toast("Sie sind nicht der Empfänger dieser Einladung.")
+
+                    400, 404 -> toast("Einladungscode ungültig!")
+
+                    410 -> toast("Der Einladungscode ist abgelaufen!")
 
                     else -> toast("Fehler: $responseCode")
                 }
@@ -475,7 +499,7 @@ class SettingsActivity : AppCompatActivity() {
 
                     401 -> toast("Token ungültig!")
 
-                    403 -> toast("Einladungscode ungültig!")
+                    400, 403, 404 -> toast("Einladungscode ungültig!")
 
                     else -> toast("Fehler: $responseCode")
                 }
@@ -503,7 +527,11 @@ class SettingsActivity : AppCompatActivity() {
                 }
 
                 when (responseCode) {
-                    200 -> toast("Verlassen erfolgreich!")
+                    200 -> {
+                        toast("Verlassen erfolgreich!")
+                        // Danach gilt wieder die eigene Gruppe: Mitglieder neu laden
+                        showMembers()
+                    }
 
                     400 -> toast("Ungültige Anfrage!")
 
@@ -610,7 +638,14 @@ class SettingsActivity : AppCompatActivity() {
                             clear()
                             apply()
                         }
-                        syncWithServer(prefs)
+                        clearDisplayedAccountData()
+
+                        // Über ConnectionGuard, damit nicht parallel zur Hintergrundprüfung
+                        // zwei neue Konten angelegt werden
+                        if (ConnectionGuard.syncNow() == SyncResult.SUCCESS) {
+                            loadCurrentSettings()
+                            showMembers()
+                        }
                     }
 
                     401 -> toast("Ungültige Anmeldedaten")
@@ -618,10 +653,20 @@ class SettingsActivity : AppCompatActivity() {
                     else -> toast("Fehler beim Entfernen (Code: $responseCode)")
                 }
             } catch (e: Exception) {
-                Log.e("RemoveProduct", "Fehler beim Entfernen des Produkts", e)
-                toast("Fehler beim Entfernen")
+                Log.e("SettingsActivity", "Fehler beim Löschen des Kontos", e)
+                toast("Netzwerkfehler")
             }
         }
+    }
+
+    /** Entfernt alle Kontodaten der gelöschten Daten aus der Anzeige. */
+    private fun clearDisplayedAccountData() {
+        findViewById<RecyclerView>(R.id.rvMembers).adapter = null
+        editTextEmail.text.clear()
+        editTextVerificationCode.text.clear()
+
+        // liest die geleerten Prefs: Status "Nicht verifiziert", Switch aus und deaktiviert
+        loadCurrentSettings()
     }
 
     private fun getAppVersionText(): String {
