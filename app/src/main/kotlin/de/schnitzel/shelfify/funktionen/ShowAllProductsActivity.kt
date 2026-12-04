@@ -1,72 +1,131 @@
 package de.schnitzel.shelfify.funktionen
 
-import android.annotation.SuppressLint
+import android.content.SharedPreferences
 import android.os.Bundle
 import android.widget.Button
 import android.widget.EditText
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import de.schnitzel.shelfify.R
+import de.schnitzel.shelfify.api.ApiClient
 import de.schnitzel.shelfify.api.ApiConfig.BASE_URL
+import de.schnitzel.shelfify.api.AuthenticationRefreshListener
+import de.schnitzel.shelfify.api.ConnectionGuard
 import de.schnitzel.shelfify.api.productRequest
-import de.schnitzel.shelfify.prefs
 import de.schnitzel.shelfify.util.Products
 import de.schnitzel.shelfify.util.adapter.ProductAdapter
-import okhttp3.OkHttpClient
+import kotlinx.coroutines.launch
 import okhttp3.Request
 
-class ShowAllProductsActivity : AppCompatActivity() {
+class ShowAllProductsActivity : AppCompatActivity(), AuthenticationRefreshListener {
     private lateinit var recyclerView: RecyclerView
+    private lateinit var prefs: SharedPreferences
 
-    @SuppressLint("MissingInflatedId")
+    private var loadedProducts: List<Products> = emptyList()
+    private var submittedSearchTerm: String? = null
+    private var loadedAtGeneration = -1
+
+    // true nur, solange eine Anfrage läuft (eine leere Liste heißt nicht "lädt noch")
+    private var loading = false
+    private var requestSequence = 0
+    private var loadFailed = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_show_all)
 
-        val etSearch : EditText = findViewById(R.id.etSearch)
-        val btnSearch: Button = findViewById(R.id.btnSearch)
+        prefs = getSharedPreferences("AppPrefs", MODE_PRIVATE)
 
-        val token = prefs.getString("token", "null")
-        val id = prefs.getInt("app_id", -1)
-        val url = "${BASE_URL}/products?id=$id&token=$token"
+        val etSearch: EditText = findViewById(R.id.etSearch)
+        val btnSearch: Button = findViewById(R.id.btnSearch)
 
         recyclerView = findViewById(R.id.recyclerView)
         recyclerView.layoutManager = LinearLayoutManager(this)
 
-        var products : List<Products>? = null
-        val client = OkHttpClient()
-        val request = Request.Builder()
-            .url(url)
-            .build()
-        Thread {
-            products = productRequest(request, client)
-
-            val data = ProductAdapter(products ?: emptyList())
-
-            runOnUiThread {
-                recyclerView.adapter = data
-            }
-        }.start()
+        loadProducts()
 
         btnSearch.setOnClickListener {
-            val productList : MutableList<Products> = mutableListOf()
             val searchTerm = etSearch.text.toString().lowercase()
-            for (product in products ?: emptyList()) {
-                if (product.ean.lowercase().contains(searchTerm)) {
-                   productList.add(product)
-                }
-            }
 
-            if (productList.isEmpty()) {
-                Toast.makeText(this, "Produkt nicht gefunden!", Toast.LENGTH_SHORT).show()
+            if (loading) {
+                toast("Produkte werden noch geladen, bitte warten!")
                 return@setOnClickListener
             }
-            val data = ProductAdapter(productList)
-            runOnUiThread {
-                recyclerView.adapter = data
+
+            if (loadFailed) {
+                toast("Produkte konnten nicht geladen werden!")
+                return@setOnClickListener
+            }
+
+            if (loadedProducts.isEmpty()) {
+                toast("Keine Produkte vorhanden!")
+                return@setOnClickListener
+            }
+
+            submittedSearchTerm = searchTerm
+            val filteredList = filterProducts(loadedProducts)
+
+            // Auch eine leere Trefferliste setzen, damit keine veralteten Ergebnisse stehen bleiben
+            recyclerView.adapter = ProductAdapter(filteredList)
+
+            if (filteredList.isEmpty()) {
+                toast("Keine Produkte gefunden!")
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Nach einem Verbindungsabbruch (Sperrscreen) die Liste neu laden
+        if (loadedAtGeneration != ConnectionGuard.reconnectCount) loadProducts()
+    }
+
+    override fun onAuthenticationRefreshed() {
+        loadProducts()
+    }
+
+    private fun loadProducts() {
+        loadedAtGeneration = ConnectionGuard.reconnectCount
+        val currentRequest = ++requestSequence
+        loading = true
+        loadFailed = false
+
+        // Token jedes Mal frisch lesen, der Sync kann ihn inzwischen erneuert haben
+        val accessToken = prefs.getString("accessToken", "")
+        val request = Request.Builder()
+            .url("$BASE_URL/products")
+            .addHeader("Authorization", "Bearer $accessToken")
+            .build()
+
+        lifecycleScope.launch {
+            val result = productRequest(request, ApiClient.client)
+            if (currentRequest != requestSequence) return@launch
+
+            loading = false
+            if (result != null) {
+                loadedProducts = result
+                recyclerView.adapter = ProductAdapter(filterProducts(loadedProducts))
+            } else {
+                loadFailed = true
+                loadedProducts = emptyList()
+                recyclerView.adapter = ProductAdapter(emptyList())
+                loadedAtGeneration = -1
+                toast("Fehler beim Laden der Produkte!")
+            }
+        }
+    }
+
+    private fun filterProducts(products: List<Products>): List<Products> {
+        val searchTerm = submittedSearchTerm ?: return products
+        return products.filter { product ->
+            product.name.lowercase().contains(searchTerm)
+        }
+    }
+
+    private fun toast(message: String) {
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
     }
 }

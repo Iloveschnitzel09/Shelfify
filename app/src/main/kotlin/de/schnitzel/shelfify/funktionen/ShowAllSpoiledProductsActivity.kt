@@ -2,36 +2,103 @@ package de.schnitzel.shelfify.funktionen
 
 import android.app.AlertDialog
 import android.content.DialogInterface
+import android.content.SharedPreferences
 import android.os.Bundle
 import android.widget.Button
 import android.widget.EditText
 import android.widget.NumberPicker
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import de.schnitzel.shelfify.R
-import de.schnitzel.shelfify.api.ApiConfig
+import de.schnitzel.shelfify.api.ApiClient
+import de.schnitzel.shelfify.api.ApiConfig.BASE_URL
+import de.schnitzel.shelfify.api.AuthenticationRefreshListener
+import de.schnitzel.shelfify.api.ConnectionGuard
 import de.schnitzel.shelfify.api.productRequest
-import de.schnitzel.shelfify.prefs
 import de.schnitzel.shelfify.util.Products
 import de.schnitzel.shelfify.util.adapter.ProductAdapter
-import okhttp3.OkHttpClient
+import kotlinx.coroutines.launch
 import okhttp3.Request
 
-class ShowAllSpoiledProductsActivity : AppCompatActivity() {
+class ShowAllSpoiledProductsActivity : AppCompatActivity(), AuthenticationRefreshListener {
     private lateinit var recyclerView: RecyclerView
+    private lateinit var prefs: SharedPreferences
+
+    private var loadedProducts: List<Products> = emptyList()
+    private var submittedSearchTerm: String? = null
+    private var selectedDays = -1
+    private var loadedAtGeneration = -1
+
+    // true nur, solange eine Anfrage läuft (eine leere Liste heißt nicht "lädt noch")
+    private var loading = false
+    private var requestSequence = 0
+    private var loadFailed = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_show_all)
 
+        prefs = getSharedPreferences("AppPrefs", MODE_PRIVATE)
+
+        val etSearch: EditText = findViewById(R.id.etSearch)
+        val btnSearch: Button = findViewById(R.id.btnSearch)
+
         recyclerView = findViewById(R.id.recyclerView)
         recyclerView.layoutManager = LinearLayoutManager(this)
 
-        val etSearch : EditText = findViewById(R.id.etSearch)
-        val btnSearch: Button = findViewById(R.id.btnSearch)
+        btnSearch.setOnClickListener {
+            val searchTerm = etSearch.text.toString().lowercase()
 
+            if (selectedDays == -1) {
+                showDaysDialog()
+                return@setOnClickListener
+            }
+
+            if (loading) {
+                toast("Produkte werden noch geladen, bitte warten!")
+                return@setOnClickListener
+            }
+
+            if (loadFailed) {
+                toast("Produkte konnten nicht geladen werden!")
+                return@setOnClickListener
+            }
+
+            if (loadedProducts.isEmpty()) {
+                toast("Keine Produkte im gewählten Zeitraum!")
+                return@setOnClickListener
+            }
+
+            submittedSearchTerm = searchTerm
+            val filteredList = filterProducts(loadedProducts)
+
+            // Auch eine leere Trefferliste setzen, damit keine veralteten Ergebnisse stehen bleiben
+            recyclerView.adapter = ProductAdapter(filteredList)
+
+            if (filteredList.isEmpty()) {
+                toast("Keine Produkte gefunden!")
+            }
+        }
+
+        showDaysDialog()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Nach einem Verbindungsabbruch (Sperrscreen) die Liste neu laden
+        if (selectedDays != -1 && loadedAtGeneration != ConnectionGuard.reconnectCount) {
+            loadProducts()
+        }
+    }
+
+    override fun onAuthenticationRefreshed() {
+        if (selectedDays != -1) loadProducts()
+    }
+
+    private fun showDaysDialog() {
         val builder = AlertDialog.Builder(this)
         builder.setTitle("Wie viele Tage im voraus?")
 
@@ -46,8 +113,8 @@ class ShowAllSpoiledProductsActivity : AppCompatActivity() {
         builder.setPositiveButton(
             "OK"
         ) { _, _ ->
-            val selectedDays = numberPicker.value
-            loadSpoiledProducts(selectedDays, btnSearch, etSearch)
+            selectedDays = numberPicker.value
+            loadProducts()
         }
 
         builder.setNegativeButton(
@@ -57,45 +124,47 @@ class ShowAllSpoiledProductsActivity : AppCompatActivity() {
         builder.show()
     }
 
-    private fun loadSpoiledProducts(days: Int, btnSearch: Button, etSearch: EditText) {
-        val token = prefs.getString("token", "null")
-        val id = prefs.getInt("app_id", -1)
-        val url = "${ApiConfig.BASE_URL}/products?id=$id&token=$token&days=$days"
+    private fun loadProducts() {
+        loadedAtGeneration = ConnectionGuard.reconnectCount
+        val currentRequest = ++requestSequence
+        loading = true
+        loadFailed = false
 
-        recyclerView = findViewById(R.id.recyclerView)
-        recyclerView.layoutManager = LinearLayoutManager(this)
-
-        var products : List<Products>? = null
-        val client = OkHttpClient()
+        // Token jedes Mal frisch lesen, der Sync kann ihn inzwischen erneuert haben
+        val accessToken = prefs.getString("accessToken", "")
         val request = Request.Builder()
-            .url(url)
+            .url("$BASE_URL/products?days=$selectedDays")
+            .addHeader("Authorization", "Bearer $accessToken")
             .build()
-        Thread {
-            products = productRequest(request, client)
 
-            val data = ProductAdapter(products ?: emptyList())
-            runOnUiThread {
-                recyclerView.adapter = data
-            }
-        }.start()
+        lifecycleScope.launch {
+            val result = productRequest(request, ApiClient.client)
 
-        btnSearch.setOnClickListener {
-            val prolist : MutableList<Products> = mutableListOf()
-            val searchTerm = etSearch.text.toString().lowercase()
-            for (product in products ?: emptyList()) {
-                if (product.ean.lowercase().contains(searchTerm)) {
-                    prolist.add(product)
-                }
-            }
+            // Antwort einer älteren Anfrage (inzwischen neu verbunden und neu geladen): verwerfen
+            if (currentRequest != requestSequence) return@launch
 
-            if (prolist.isEmpty()) {
-                Toast.makeText(this, "Produkt nicht gefunden!", Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
-            }
-            val data = ProductAdapter(prolist)
-            runOnUiThread {
-                recyclerView.adapter = data
+            loading = false
+            if (result != null) {
+                loadedProducts = result
+                recyclerView.adapter = ProductAdapter(filterProducts(loadedProducts))
+            } else {
+                loadFailed = true
+                loadedProducts = emptyList()
+                recyclerView.adapter = ProductAdapter(emptyList())
+                loadedAtGeneration = -1
+                toast("Fehler beim Laden der Produkte!")
             }
         }
+    }
+
+    private fun filterProducts(products: List<Products>): List<Products> {
+        val searchTerm = submittedSearchTerm ?: return products
+        return products.filter { product ->
+            product.name.lowercase().contains(searchTerm)
+        }
+    }
+
+    private fun toast(message: String) {
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
     }
 }

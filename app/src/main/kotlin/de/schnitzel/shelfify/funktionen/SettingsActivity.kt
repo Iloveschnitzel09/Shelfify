@@ -3,13 +3,10 @@ package de.schnitzel.shelfify.funktionen
 import android.annotation.SuppressLint
 import android.app.AlertDialog
 import android.content.DialogInterface
-import android.content.SharedPreferences
-import android.graphics.Color
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
-import android.text.Spannable
-import android.text.SpannableString
-import android.text.style.ForegroundColorSpan
 import android.util.Log
 import android.util.Patterns
 import android.widget.Button
@@ -20,56 +17,69 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.edit
+import androidx.core.content.pm.PackageInfoCompat
+import androidx.core.graphics.toColorInt
 import androidx.core.view.isVisible
+import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.card.MaterialCardView
 import com.google.gson.Gson
-import com.google.gson.reflect.TypeToken
 import de.schnitzel.shelfify.R
+import de.schnitzel.shelfify.api.ApiClient
 import de.schnitzel.shelfify.api.ApiConfig.BASE_URL
-import de.schnitzel.shelfify.funktionen.sub.DatagroupService.inviteGroup
-import de.schnitzel.shelfify.funktionen.sub.DatagroupService.joinGroup
-import de.schnitzel.shelfify.funktionen.sub.DatagroupService.leaveGroup
+import de.schnitzel.shelfify.api.AuthenticationRefreshListener
+import de.schnitzel.shelfify.api.ConnectionGuard
+import de.schnitzel.shelfify.api.SyncResult
 import de.schnitzel.shelfify.prefs
 import de.schnitzel.shelfify.util.adapter.MemberAdapter
 import de.schnitzel.shelfify.util.disableButton
-import de.schnitzel.shelfify.util.syncWithServer
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import okhttp3.FormBody
-import okhttp3.OkHttpClient
 import okhttp3.Request
-import java.net.HttpURLConnection
-import java.net.URL
-import java.net.URLEncoder
-import java.nio.charset.StandardCharsets
 
-class SettingsActivity : AppCompatActivity() {
+private data class GroupMembersResponse(
+    val owner: Boolean,
+    val members: List<String>
+)
 
-    val client = OkHttpClient()
+class SettingsActivity : AppCompatActivity(), AuthenticationRefreshListener {
     private lateinit var editTextEmail: EditText
     private lateinit var editTextVerificationCode: EditText
     private lateinit var tvVerificationStatus: TextView
+    private lateinit var verificationContainer: LinearLayout
 
-    @SuppressLint("UseSwitchCompatOrMaterialCode")
+    @SuppressLint("UseSwitchCompatOrMaterialCode") // shitty IDE won't shut up
     private lateinit var switchNotifications: Switch
     private lateinit var btnVerify: Button
     private lateinit var btnRequestCode: Button
     private lateinit var btnInvite: Button
     private lateinit var etJoinCode: EditText
     private lateinit var btnJoin: Button
+    private lateinit var btnBlock: Button
     private lateinit var btnLeave: Button
     private lateinit var etInviteEmail: EditText
-    private lateinit var  btnDeleteData : Button
+    private lateinit var btnDeleteData: Button
+
+    private val client = ApiClient.client
+
+    // Nummeriert die Anfragen des Benachrichtigungs-Switches: nur die neueste darf die Anzeige ändern
+    private var notifyRequestId = 0
+    private var memberRequestId = 0
+    private var observedAccountProvisionCount = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_settings)
+        observedAccountProvisionCount = ConnectionGuard.accountProvisionCount
 
 
-        // UI-Elemente initialisieren
         editTextEmail = findViewById(R.id.etEmail)
         editTextVerificationCode = findViewById(R.id.etVerificationCode)
         tvVerificationStatus = findViewById(R.id.tvVerificationStatus)
+        verificationContainer = findViewById(R.id.verificationContainer)
         switchNotifications = findViewById(R.id.switchNotifications)
         btnRequestCode = findViewById(R.id.btnRequestCode)
         btnVerify = findViewById(R.id.btnVerify)
@@ -78,103 +88,66 @@ class SettingsActivity : AppCompatActivity() {
         etJoinCode = findViewById(R.id.etJoinCode)
         btnJoin = findViewById(R.id.btnJoin)
         btnLeave = findViewById(R.id.btnLeave)
+        btnBlock = findViewById(R.id.btnBlock)
         btnDeleteData = findViewById(R.id.btnDelete)
 
-        val btnSaveEmail: Button = findViewById(R.id.btnSaveEmail)
-
-        val verifyHeader : MaterialCardView = findViewById(R.id.tvVerificationHeader)
-        val verifySection : LinearLayout = findViewById(R.id.verificationSection)
-        val emailHeader : MaterialCardView = findViewById(R.id.tvEmailHeader)
-        val emailSection : LinearLayout = findViewById(R.id.emailSection)
+        val emailHeader: MaterialCardView = findViewById(R.id.tvEmailHeader)
+        val emailSection: LinearLayout = findViewById(R.id.emailSection)
         val notifyHeader: MaterialCardView = findViewById(R.id.tvNotificationsHeader)
         val notifySection: LinearLayout = findViewById(R.id.notificationsSection)
         val groupHeader: MaterialCardView = findViewById(R.id.tvGroupHeader)
         val groupSection: LinearLayout = findViewById(R.id.groupSection)
-        val memberHeader: MaterialCardView = findViewById(R.id.tvMemberHeader)
-        val memberSection: LinearLayout = findViewById(R.id.memberSection)
         val deleteHeader: MaterialCardView = findViewById(R.id.tvDeleteHeader)
         val deleteSection: LinearLayout = findViewById(R.id.deleteSection)
-
-
-        var email = prefs.getString("email", "null") ?: "null"
-        val token = prefs.getString("token", "null") ?: "null"
 
         loadCurrentSettings()
 
         emailHeader.setOnClickListener { emailSection.isVisible = !emailSection.isVisible }
-        verifyHeader.setOnClickListener {
-            if (!prefs.getString("email", "null").equals("null")) {
-                verifySection.isVisible = !verifySection.isVisible
-            } else {
-                Toast.makeText(this, "E-Mail muss erst hinzugefügt werden", Toast.LENGTH_SHORT).show()
-            }
-        }
         notifyHeader.setOnClickListener {
             if (prefs.getBoolean("verify", false)) {
                 notifySection.isVisible = !notifySection.isVisible
             } else {
-                Toast.makeText(this, "E-Mail muss erst verifiziert werden", Toast.LENGTH_SHORT).show()
+                toast("E-Mail muss erst verifiziert werden")
             }
         }
         groupHeader.setOnClickListener {
             if (!prefs.getString("email", "null").equals("null")) {
                 groupSection.isVisible = !groupSection.isVisible
             } else {
-                Toast.makeText(this, "E-Mail muss erst hinzugefügt werden", Toast.LENGTH_SHORT).show()
-            }
-        }
-        memberHeader.setOnClickListener {
-            if (!prefs.getString("email", "null").equals("null")) {
-                showMembers()
-                memberSection.isVisible = !memberSection.isVisible
-            } else {
-                Toast.makeText(this, "E-Mail muss erst hinzugefügt werden", Toast.LENGTH_SHORT).show()
+                toast("E-Mail muss erst hinzugefügt werden")
             }
         }
         deleteHeader.setOnClickListener {
             deleteSection.isVisible = !deleteSection.isVisible
         }
 
-        btnSaveEmail.setOnClickListener {
-            val etemail = editTextEmail.text.toString().trim()
-            if (isValidEmail(etemail)) {
-                saveEmail(etemail, prefs)
-            } else {
-                Toast.makeText(this, "Bitte gültige E-Mail-Adresse eingeben", Toast.LENGTH_SHORT)
-                    .show()
-            }
-        }
-
         btnRequestCode.setOnClickListener {
-            email = prefs.getString("email", "null") ?: "null"
-            if (email != "null" || token != "null") {
-                requestVerificationCode(email, token)
+            val email = editTextEmail.text.toString().trim()
+            if (isValidEmail(email)) {
+                requestVerificationCode(email)
             } else {
-                Toast.makeText(this, "Bitte gültige E-Mail-Adresse speichern", Toast.LENGTH_SHORT)
-                    .show()
+                toast("Bitte gültige E-Mail-Adresse eingeben")
             }
         }
 
         btnVerify.setOnClickListener {
             val code = editTextVerificationCode.text.toString().trim()
             if (code.length == 6) {
-                verifyCode(email, code, token, prefs)
+                verifyCode(code)
             } else {
-                Toast.makeText(this, "Bitte gültigen 6-stelligen Code eingeben", Toast.LENGTH_SHORT)
-                    .show()
+                toast("Bitte gültigen 6-stelligen Code eingeben")
             }
         }
 
         switchNotifications.setOnClickListener { _ ->
             if (prefs.getBoolean("verify", false)) {
-                setNotificationPreference(email, true, token, prefs)
+                setNotificationPreference(switchNotifications.isChecked)
                 prefs.edit { putBoolean("verify", true) }
             } else {
                 switchNotifications.isChecked = false
-                setNotificationPreference(email, false, token, prefs)
+                setNotificationPreference(false)
                 prefs.edit { putBoolean("verify", false) }
-                Toast.makeText(this, "E-Mail muss erst verifiziert werden", Toast.LENGTH_SHORT)
-                    .show()
+                toast("E-Mail muss erst verifiziert werden")
             }
         }
 
@@ -183,23 +156,23 @@ class SettingsActivity : AppCompatActivity() {
 
             val email = etInviteEmail.text.toString().trim()
             if (!isValidEmail(email)) {
-                Toast.makeText(this, "Bitte gültige E-Mail-Adresse eingeben", Toast.LENGTH_SHORT)
-                    .show()
+                toast("Bitte gültige E-Mail-Adresse eingeben")
                 return@setOnClickListener
             }
 
-            inviteGroup(prefs, email, this)
-            etJoinCode.text.clear()
+            inviteGroup(email)
+            etInviteEmail.text.clear()
         }
 
         btnJoin.setOnClickListener {
-            val code = etJoinCode.text.toString()
-            if (code.isEmpty() || code.length != 6) {
-                Toast.makeText(this, "Bitte gültigen Einladungscode eingeben", Toast.LENGTH_SHORT)
-                    .show()
-                return@setOnClickListener
-            }
-            joinGroup(prefs, code, this)
+            val code = getCode() ?: return@setOnClickListener
+            joinGroup(code)
+            etJoinCode.text.clear()
+        }
+
+        btnBlock.setOnClickListener {
+            val code = getCode() ?: return@setOnClickListener
+            blockGroup(code)
             etJoinCode.text.clear()
         }
 
@@ -208,8 +181,7 @@ class SettingsActivity : AppCompatActivity() {
                 .setTitle("Gruppe verlassen")
                 .setMessage("Bist du sicher, dass du die Datengruppe verlassen möchtest?")
                 .setPositiveButton("Ja") { _, _ ->
-                    leaveGroup(prefs, this)
-                    showMembers()
+                    leaveGroup()
                 }
                 .setNegativeButton("Abbrechen", null)
                 .show()
@@ -218,344 +190,439 @@ class SettingsActivity : AppCompatActivity() {
         btnDeleteData.setOnClickListener {
             deleteConfirmation()
         }
+
+        showMembers()
+        findViewById<TextView>(R.id.textViewVersion).text = getAppVersionText()
     }
 
-    @SuppressLint("SetTextI18n")
-    private fun loadCurrentSettings() {
-        Thread {
-            try {
-                // Email anzeigen
-                val email = prefs.getString("email", "null") ?: "null"
-                if (email != "null") {
-                    runOnUiThread { editTextEmail.setText(email) }
-                } else {
-                    runOnUiThread { editTextEmail.text.clear() }
-                }
-
-                // Verifizierungsstatus anzeigen
-                val verified = prefs.getBoolean("verify", false)
-                val notify = prefs.getBoolean("notify", false)
-                runOnUiThread {
-                    if (verified) {
-                        switchNotifications.isEnabled = true
-                        btnVerify.isEnabled = false
-                        btnRequestCode.isEnabled = false
-                        editTextVerificationCode.isEnabled = false
-                    } else {
-                        switchNotifications.isEnabled = false
-                        btnVerify.isEnabled = true
-                        btnRequestCode.isEnabled = true
-                        editTextVerificationCode.isEnabled = true
-                    }
-
-                    switchNotifications.isChecked = notify
-                    colorVerifyText(verified)
-                }
-            } catch (e: Exception) {
-                Log.e("SettingsActivity", e.stackTrace.toString())
-            }
-        }.start() // Ende Thread
+    override fun onResume() {
+        super.onResume()
+        refreshIfAccountWasProvisioned()
     }
 
-    private fun requestVerificationCode(email: String, token: String) {
-        Thread {
-            try {
-                val conn = URL(
-                    "$BASE_URL/requestVerificode?email=${
-                        URLEncoder.encode(
-                            email,
-                            "UTF-8"
-                        )
-                    }&token=$token"
-                ).openConnection() as HttpURLConnection
-
-                disableButton(btnRequestCode, "Erneut senden in ", "Code erneut anfordern", 60)
-
-                conn.requestMethod = "POST"
-                val responseCode = conn.responseCode
-
-                runOnUiThread {
-                    when (responseCode) {
-                        200 -> {
-                            Toast.makeText(
-                                this,
-                                "Verifizierungscode wurde gesendet",
-                                Toast.LENGTH_SHORT
-                            ).show()
-                            loadCurrentSettings()
-                        }
-                        401 -> {
-                            Toast.makeText(
-                                this,
-                                "Ungültige Anmeldedaten",
-                                Toast.LENGTH_SHORT
-                            ).show()
-                        }
-                        502 -> {
-                            Toast.makeText(
-                                this,
-                                "Netzwerkfehler",
-                                Toast.LENGTH_SHORT
-                            ).show()
-                        }
-                        else -> {
-                            Toast.makeText(
-                                this,
-                                "Fehler beim Senden des Codes: $responseCode",
-                                Toast.LENGTH_SHORT
-                            ).show()
-                        }
-                    }
-                }
-                conn.disconnect()
-            } catch (e: Exception) {
-                Log.e("SettingsActivity", e.stackTrace.toString())
-                runOnUiThread { Toast.makeText(this, "Netzwerkfehler", Toast.LENGTH_SHORT).show() }
-            }
-        }.start()
+    override fun onAuthenticationRefreshed() {
+        refreshIfAccountWasProvisioned()
     }
 
-    private fun verifyCode(email: String, code: String, token: String, prefs: SharedPreferences) {
-        Thread {
-            try {
-                val url = URL("$BASE_URL/verifyCode")
-                val conn = url.openConnection() as HttpURLConnection
-                conn.requestMethod = "POST"
-                conn.doOutput = true
-                conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+    private fun refreshIfAccountWasProvisioned() {
+        val provisionCount = ConnectionGuard.accountProvisionCount
+        if (provisionCount == observedAccountProvisionCount) return
 
-                val postData = "email=${URLEncoder.encode(email, "UTF-8")}&code=${
-                    URLEncoder.encode(
-                        code,
-                        "UTF-8"
-                    )
-                }&token=$token"
-                conn.outputStream.use { os ->
-                    os.write(postData.toByteArray(StandardCharsets.UTF_8))
-                }
-
-                val responseCode = conn.responseCode
-                runOnUiThread {
-                    when (responseCode) {
-                        200 -> {
-                            Toast.makeText(this, "E-Mail erfolgreich verifiziert", Toast.LENGTH_SHORT)
-                                .show()
-                            prefs.edit { putBoolean("verify", true) }
-                            loadCurrentSettings()
-                        }
-                        400 -> Toast.makeText(this, "Ungültiger Code", Toast.LENGTH_SHORT).show()
-                        502 -> Toast.makeText(this, "Netzwerkfehler", Toast.LENGTH_SHORT).show()
-                        else -> Toast.makeText(this, "Fehler bei der Verifizierung (Code: $responseCode)", Toast.LENGTH_SHORT).show()
-                    }
-                }
-                conn.disconnect()
-            } catch (e: Exception) {
-                Log.e("SettingsActivity", e.stackTrace.toString())
-                runOnUiThread { Toast.makeText(this, "Netzwerkfehler", Toast.LENGTH_SHORT).show() }
-            }
-        }.start()
+        observedAccountProvisionCount = provisionCount
+        loadCurrentSettings()
+        showMembers()
     }
 
-    private fun setNotificationPreference(
-        email: String,
-        notify: Boolean,
-        token: String,
-        prefs: SharedPreferences
-    ) {
-        Thread {
-            try {
-                val url = URL("$BASE_URL/setNotifyPreference")
-                val conn = url.openConnection() as HttpURLConnection
-                conn.requestMethod = "POST"
-                conn.doOutput = true
-                conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
-
-                val postData = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    "email=${URLEncoder.encode(email, StandardCharsets.UTF_8)}&token=$token"
-                } else {
-                    "email=${URLEncoder.encode(email, "UTF-8")}&token=$token"
-                }
-
-                conn.outputStream.use { os ->
-                    os.write(postData.toByteArray(StandardCharsets.UTF_8))
-                }
-
-                val responseCode = conn.responseCode
-                runOnUiThread {
-                    when (responseCode) {
-                        200 -> {
-                            prefs.edit { putBoolean("notify", notify) }
-                            Toast.makeText(
-                                this,
-                                "Benachrichtigungseinstellungen gespeichert",
-                                Toast.LENGTH_SHORT
-                            ).show()
-                        }
-                        401 -> {
-                            Toast.makeText(
-                                this,
-                                "Ungültige Anmeldedaten",
-                                Toast.LENGTH_SHORT
-                            ).show()
-                            switchNotifications.isChecked = !notify
-                        }
-                        502 -> {
-                            Toast.makeText(
-                                this,
-                                "Netzwerkfehler",
-                                Toast.LENGTH_SHORT
-                            ).show()
-                            switchNotifications.isChecked = !notify
-                        }
-                        else -> {
-                            Toast.makeText(
-                                this,
-                                "Fehler beim Speichern der Einstellungen (Code: $responseCode)",
-                                Toast.LENGTH_SHORT
-                            ).show()
-                            switchNotifications.isChecked = !notify
-                        }
-                    }
-                }
-                conn.disconnect()
-            } catch (e: Exception) {
-                Log.e("SettingsActivity", e.stackTrace.toString())
-                runOnUiThread {
-                    Toast.makeText(this, "Netzwerkfehler", Toast.LENGTH_SHORT).show()
-                }
-            }
-        }.start()
-    }
-
-    private fun saveEmail(email: String, prefs: SharedPreferences) {
-        Thread {
-            try {
-                val id = prefs.getInt("app_id", -1)
-                val token = prefs.getString("token", null)
-
-                val formBody = FormBody.Builder()
-                    .add("email", email)
-                    .add("id", id.toString())
-                    .add("token", token ?: "")
-                    .build()
-
-                val request = Request.Builder()
-                    .url("$BASE_URL/setEmail")
-                    .post(formBody)
-                    .build()
-
-                val response =  client.newCall(request).execute()
-
-                if (response.isSuccessful) prefs.edit {
-                    putString("email", email)
-                    putBoolean("verify", false)
-                    putBoolean("notify", false)
-                }
-
-                runOnUiThread {
-                    when (response.code) {
-                        200 -> {
-                            Toast.makeText(this, "E-Mail-Adresse gespeichert", Toast.LENGTH_SHORT)
-                                .show()
-                            syncWithServer()
-                            loadCurrentSettings()
-                        }
-                        409 -> Toast.makeText(
-                            this,
-                            "Diese E-Mail wird bereits verwendet",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                        401 -> Toast.makeText(this, "Ungültiger Token", Toast.LENGTH_SHORT).show()
-                        502 -> Toast.makeText(this, "Netzwerkfehler", Toast.LENGTH_SHORT).show()
-                        else -> Toast.makeText(this, "Fehler beim Speichern (Code: ${response.code})", Toast.LENGTH_SHORT)
-                            .show()
-                    }
-                }
-            } catch (e: Exception) {
-                Log.e("SettingsActivity", e.stackTrace.toString())
-                runOnUiThread { Toast.makeText(this, "Netzwerkfehler", Toast.LENGTH_SHORT).show() }
-            }
-        }.start()
-    }
-
-    @SuppressLint("SetTextI18n")
-    private fun showMembers() {
-        Thread{
-            val token = prefs.getString("token", "null")
-            val id = prefs.getInt("app_id", -1)
-            val url = "${BASE_URL}/datagroupMembers?id=$id&token=$token"
-
-            val request = Request.Builder()
-                .url(url)
-                .build()
-
-            val response = client.newCall(request).execute()
-            if (response.isSuccessful){
-                if (response.body != null) {
-                    val gson = Gson()
-                    val listType = object : TypeToken<List<Map<String, List<String>>>>() {}.type
-                    val data: List<Map<String, List<String>>> = gson.fromJson(response.body?.charStream(), listType)
-
-                    val owner = data.firstOrNull { it.containsKey("owner") }?.get("owner")?.firstOrNull()?.toBoolean() ?: false
-                    val members = data.firstOrNull { it.containsKey("members") }?.get("members") ?: emptyList()
-
-                    runOnUiThread {
-                        val recyclerView : RecyclerView = findViewById(R.id.recyclerViewMembers)
-
-                        recyclerView.layoutManager = LinearLayoutManager(this)
-                        recyclerView.adapter = MemberAdapter(members, owner)
-                    }
-                }
-            } else {
-                runOnUiThread {
-                    when (response.code) {
-                        401 -> Toast.makeText(this, "Ungültige Anmeldedaten", Toast.LENGTH_SHORT).show()
-                        502 -> Toast.makeText(this, "Netzwerkfehler", Toast.LENGTH_SHORT).show()
-                        else -> Toast.makeText(this, "Fehler beim Laden der Mitglieder (Code: ${response.code})", Toast.LENGTH_SHORT).show()
-                    }
-                }
-            }
-        }.start()
-    }
-    private fun colorVerifyText(verified: Boolean) {
-        val statusText : String
-        val color : Int
-        val start : Int
-        val end : Int
-
-        if(verified) {
-            statusText = "Verifizierungsstatus: Verifiziert"
-            start = statusText.indexOf("Verifiziert")
-            end = start + "Verifiziert".length
-            color = Color.GREEN
-        } else {
-            statusText = "Verifizierungsstatus: Nicht verifiziert"
-             start = statusText.indexOf("Nicht verifiziert")
-            end = start + "Nicht verifiziert".length
-            color = Color.RED
+    private fun getCode(): String? {
+        val code = etJoinCode.text.toString()
+        if (code.isEmpty() || code.length != 6) {
+            toast("Bitte gültigen Einladungscode eingeben")
+            return null
         }
-        val spannable = SpannableString(statusText)
+        return code
+    }
 
-        spannable.setSpan(
-            ForegroundColorSpan(color),
-            start,
-            end,
-            Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
-        )
+    private fun loadCurrentSettings() {
+        lifecycleScope.launch {
+            val email = prefs.getString("email", "null") ?: "null"
+            val pendingEmail = prefs.getString("pendingEmail", null) // NEU
+            if (email != "null") {
+                editTextEmail.setText(email)
+            } else if (pendingEmail != null) {
+                editTextEmail.setText(pendingEmail)
+            } else {
+                editTextEmail.text.clear()
+            }
 
-        tvVerificationStatus.text = spannable
+            val verified = prefs.getBoolean("verify", false)
+            val notify = prefs.getBoolean("notify", false)
+
+            if (verified) {
+                switchNotifications.isEnabled = true
+                btnVerify.isEnabled = false
+                btnRequestCode.isEnabled = false
+                editTextVerificationCode.isEnabled = false
+            } else {
+                switchNotifications.isEnabled = false
+                btnVerify.isEnabled = true
+                btnRequestCode.isEnabled = true
+                editTextVerificationCode.isEnabled = true
+            }
+
+            switchNotifications.isChecked = notify
+            updateVerificationUi(verified)
+        }
+    }
+
+    private fun updateVerificationUi(verified: Boolean) {
+        if (verified) {
+            tvVerificationStatus.text = getString(R.string.status_verifiziert)
+            tvVerificationStatus.setTextColor("#81C784".toColorInt())
+        } else {
+            tvVerificationStatus.text = getString(R.string.status_nicht_verifiziert)
+            tvVerificationStatus.setTextColor("#FFB74D".toColorInt())
+        }
+        verificationContainer.isVisible = !verified && prefs.getBoolean("codeRequested", false)
+    }
+
+    private fun requestVerificationCode(email: String) {
+        val accessToken = prefs.getString("accessToken", "")
+        val body = FormBody.Builder()
+            .add("email", email)
+            .build()
+        val request = Request.Builder()
+            .url("$BASE_URL/requestVerification")
+            .addHeader("Authorization", "Bearer $accessToken")
+            .post(body)
+            .build()
+
+        lifecycleScope.launch {
+            try {
+                val responseCode = withContext(Dispatchers.IO) {
+                    client.newCall(request).execute().use { response -> response.code }
+                }
+
+                when (responseCode) {
+                    200 -> {
+                        toast("Verifizierungscode wurde gesendet")
+                        prefs.edit {
+                            putString("pendingEmail", email)
+                            putBoolean("codeRequested", true)
+                        }
+                        updateVerificationUi(prefs.getBoolean("verify", false))
+                        disableButton(
+                            btnRequestCode,
+                            "Erneut senden in ",
+                            "Code erneut anfordern",
+                            60
+                        )
+                    }
+
+                    401 -> toast("Ungültige Anmeldedaten")
+                    409 -> toast("Diese E-Mail-Adresse ist bereits vergeben")
+                    429 -> toast("Bitte warte kurz, bevor du einen neuen Code anforderst")
+                    502 -> toast("Netzwerkfehler")
+                    else -> toast("Fehler beim Senden des Codes (Code: $responseCode)")
+                }
+            } catch (e: Exception) {
+                Log.e("SettingsActivity", "Fehler beim Anfordern des Codes", e)
+                toast("Netzwerkfehler")
+            }
+        }
+    }
+
+    private fun verifyCode(code: String) {
+        val accessToken = prefs.getString("accessToken", "")
+        val body = FormBody.Builder()
+            .add("code", code)
+            .build()
+        val request = Request.Builder()
+            .url("$BASE_URL/verifyEmail")
+            .addHeader("Authorization", "Bearer $accessToken")
+            .post(body)
+            .build()
+
+        lifecycleScope.launch {
+            try {
+                val responseCode = withContext(Dispatchers.IO) {
+                    client.newCall(request).execute().use { response -> response.code }
+                }
+
+                when (responseCode) {
+                    200 -> {
+                        // Ohne gespeicherte Adresse nichts als verifiziert markieren
+                        val verifiedEmail = prefs.getString("pendingEmail", null)?.takeIf { it.isNotBlank() } ?: return@launch
+                        toast("E-Mail erfolgreich verifiziert")
+                        prefs.edit {
+                            putString("email", verifiedEmail)
+                            putBoolean("verify", true)
+                            putBoolean("codeRequested", false)
+                            remove("pendingEmail")
+                        }
+                        loadCurrentSettings()
+                    }
+
+                    400 -> toast("Ungültiger Code oder keine offene Verifizierung")
+                    401 -> toast("Ungültige Anmeldedaten")
+                    409 -> toast("Diese E-Mail-Adresse ist bereits vergeben")
+                    410 -> {
+                        toast("Der Code ist abgelaufen, bitte fordere einen neuen an")
+                        prefs.edit { putBoolean("codeRequested", false) }
+                        updateVerificationUi(prefs.getBoolean("verify", false))
+                    }
+
+                    502 -> toast("Netzwerkfehler")
+                    else -> toast("Fehler bei der Verifizierung (Code: $responseCode)")
+                }
+            } catch (e: Exception) {
+                Log.e("SettingsActivity", "Fehler bei der Verifizierung", e)
+                toast("Netzwerkfehler")
+            }
+        }
+    }
+
+    private fun setNotificationPreference(notify: Boolean) {
+        val accessToken = prefs.getString("accessToken", "")
+        val body = FormBody.Builder()
+            .add("notify", notify.toString())
+            .build()
+        val request = Request.Builder()
+            .url("$BASE_URL/updateNotify")
+            .addHeader("Authorization", "Bearer $accessToken")
+            .post(body)
+            .build()
+
+        val requestId = ++notifyRequestId
+
+        lifecycleScope.launch {
+            try {
+                val responseCode = withContext(Dispatchers.IO) {
+                    client.newCall(request).execute().use { response -> response.code }
+                }
+
+               val isLatest = requestId == notifyRequestId
+
+                when (responseCode) {
+                    200 -> {
+                        if (isLatest) {
+                            prefs.edit { putBoolean("notify", notify) }
+                            toast("Benachrichtigungseinstellungen gespeichert")
+                        }
+                    }
+
+                    else -> {
+                        if (isLatest) {
+                            toast(
+                                when (responseCode) {
+                                    401 -> "Ungültige Anmeldedaten"
+                                    502 -> "Netzwerkfehler"
+                                    else -> "Fehler beim Speichern der Einstellungen (Code: $responseCode)"
+                                }
+                            )
+                            restoreNotificationSwitch()
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e("SettingsActivity", e.stackTrace.contentToString())
+                if (requestId == notifyRequestId) {
+                    toast("Netzwerkfehler")
+                    restoreNotificationSwitch()
+                }
+            }
+        }
+    }
+
+    /** Zeigt wieder den zuletzt gespeicherten Wert an. */
+    private fun restoreNotificationSwitch() {
+        switchNotifications.isChecked = prefs.getBoolean("notify", false)
+    }
+
+    private fun inviteGroup(email: String) {
+        val accessToken = prefs.getString("accessToken", "")
+        val body = FormBody.Builder()
+            .add("email", email)
+            .build()
+        val request = Request.Builder()
+            .url("$BASE_URL/inviteUser")
+            .addHeader("Authorization", "Bearer $accessToken")
+            .post(body)
+            .build()
+
+        lifecycleScope.launch {
+            try {
+                val responseCode = withContext(Dispatchers.IO) {
+                    client.newCall(request).execute().use { response -> response.code }
+                }
+
+                when (responseCode) {
+                    200 -> toast("Einladung erfolgreich!")
+
+                    401 -> toast("Token ungültig!")
+
+                    403 -> toast("Blockierter Benutzer!")
+
+                    404 -> toast("Kein Nutzer mit der Email vorhanden")
+
+                    409 -> toast("Zu viele offene Einladungen, bitte warte kurz")
+
+                    429 -> toast("Wurde schon eingeladen, bitte warte kurz")
+
+                    else -> toast("Fehler: $responseCode")
+                }
+
+            } catch (e: Exception) {
+                Log.e("SettingsActivity", e.stackTrace.contentToString())
+                toast("Netzwerkfehler")
+            }
+        }
+    }
+
+    fun joinGroup(invCode: String) {
+        val accessToken = prefs.getString("accessToken", "")
+        val body = FormBody.Builder()
+            .add("code", invCode)
+            .build()
+        val request = Request.Builder()
+            .url("$BASE_URL/acceptInvitation")
+            .addHeader("Authorization", "Bearer $accessToken")
+            .post(body)
+            .build()
+
+        lifecycleScope.launch {
+            try {
+                val responseCode = withContext(Dispatchers.IO) {
+                    client.newCall(request).execute().use { response -> response.code }
+                }
+
+                when (responseCode) {
+                    200 -> {
+                        toast("Beitritt erfolgreich!")
+                        showMembers()
+                    }
+
+                    401 -> toast("Token ungültig!")
+
+                    403 -> toast("Sie sind nicht der Empfänger dieser Einladung.")
+
+                    400, 404 -> toast("Einladungscode ungültig!")
+
+                    410 -> toast("Der Einladungscode ist abgelaufen!")
+
+                    else -> toast("Fehler: $responseCode")
+                }
+
+            } catch (e: Exception) {
+                Log.e("SettingsActivity", e.stackTrace.contentToString())
+                toast("Netzwerkfehler")
+            }
+        }
+    }
+
+    fun blockGroup(invCode: String) {
+        val accessToken = prefs.getString("accessToken", "")
+        val body = FormBody.Builder()
+            .add("code", invCode)
+            .build()
+        val request = Request.Builder()
+            .url("$BASE_URL/blockInvitation")
+            .addHeader("Authorization", "Bearer $accessToken")
+            .post(body)
+            .build()
+
+        lifecycleScope.launch {
+            try {
+                val responseCode = withContext(Dispatchers.IO) {
+                    client.newCall(request).execute().use { response -> response.code }
+                }
+
+                when (responseCode) {
+                    200 -> toast("Einladung blockiert!")
+
+                    401 -> toast("Token ungültig!")
+
+                    400, 403, 404 -> toast("Einladungscode ungültig!")
+
+                    else -> toast("Fehler: $responseCode")
+                }
+
+            } catch (e: Exception) {
+                Log.e("SettingsActivity", e.stackTrace.contentToString())
+                toast("Netzwerkfehler")
+            }
+        }
+    }
+
+    private fun leaveGroup() {
+        val accessToken = prefs.getString("accessToken", "")
+        val body = FormBody.Builder().build()
+        val request = Request.Builder()
+            .url("$BASE_URL/leaveGroup")
+            .addHeader("Authorization", "Bearer $accessToken")
+            .post(body)
+            .build()
+
+        lifecycleScope.launch {
+            try {
+                val responseCode = withContext(Dispatchers.IO) {
+                    client.newCall(request).execute().use { response -> response.code }
+                }
+
+                when (responseCode) {
+                    200 -> {
+                        toast("Verlassen erfolgreich!")
+                        // Danach gilt wieder die eigene Gruppe: Mitglieder neu laden
+                        showMembers()
+                    }
+
+                    400 -> toast("Ungültige Anfrage!")
+
+                    401 -> toast("Token ungültig!")
+
+                    else -> toast("Fehler: $responseCode")
+                }
+            } catch (e: Exception) {
+                Log.e("SettingsActivity", e.stackTrace.contentToString())
+                toast("Netzwerkfehler")
+            }
+        }
+    }
+
+    private fun showMembers() {
+        val currentRequest = ++memberRequestId
+        val accessToken = prefs.getString("accessToken", "")
+        val request = Request.Builder()
+            .url("$BASE_URL/groupMembers")
+            .addHeader("Authorization", "Bearer $accessToken")
+            .post(FormBody.Builder().build())
+            .build()
+
+        lifecycleScope.launch {
+            try {
+                val (code, data) = withContext(Dispatchers.IO) {
+                    client.newCall(request).execute().use { response ->
+                        val parsed = if (response.isSuccessful) {
+                            Gson().fromJson(
+                                response.body?.string(),
+                                GroupMembersResponse::class.java
+                            )
+                        } else null
+                        response.code to parsed
+                    }
+                }
+
+                if (currentRequest != memberRequestId) return@launch
+
+                when {
+                    data != null -> {
+                        val rvMembers = findViewById<RecyclerView>(R.id.rvMembers)
+                        rvMembers.layoutManager = LinearLayoutManager(this@SettingsActivity)
+                        rvMembers.adapter = MemberAdapter(data.members.toMutableList(), data.owner) {
+                            showMembers()
+                        }
+                    }
+
+                    code == 401 -> toast("Ungültige Anmeldedaten")
+                    code == 502 -> toast("Netzwerkfehler")
+                    else -> toast("Fehler beim Laden der Mitglieder (Code: $code)")
+                }
+            } catch (e: Exception) {
+                Log.e("SettingsActivity", "Fehler beim Laden der Mitglieder", e)
+                toast("Netzwerkfehler")
+            }
+        }
     }
 
     private fun deleteConfirmation() {
         val builder = AlertDialog.Builder(this)
         builder.setTitle("Daten löschen")
-        builder.setMessage("Möchtest du deine Daten wirklich entgültig löschen?")
+        builder.setMessage("Möchtest du deine Daten wirklich endgültig löschen?")
         var pos = false
 
         builder.setPositiveButton(
 
             "OK"
-        ) { _,_ ->
+        ) { _, _ ->
             if (pos) {
                 pos = false
 
@@ -568,7 +635,8 @@ class SettingsActivity : AppCompatActivity() {
 
         }
 
-        builder.setNegativeButton("Abbrechen"
+        builder.setNegativeButton(
+            "Abbrechen"
         ) { dialog: DialogInterface?, _ ->
             dialog!!.cancel()
         }
@@ -577,53 +645,69 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     private fun delete() {
-        Thread {
+        val accessToken = prefs.getString("accessToken", "")
+        val request = Request.Builder()
+            .url("$BASE_URL/deleteAcc")
+            .addHeader("Authorization", "Bearer $accessToken")
+            .delete()
+            .build()
+
+        lifecycleScope.launch {
             try {
-                val token = prefs.getString("token", "null")
-                val id = prefs.getInt("app_id", -1)
-                val client = OkHttpClient()
+                val responseCode = withContext(Dispatchers.IO) {
+                    client.newCall(request).execute().use { response -> response.code }
+                }
 
-                val formBody = FormBody.Builder()
-                    .add("id", id.toString())
-                    .add("token", token ?: "")
-                    .build()
+                when (responseCode) {
+                    200 -> {
+                        toast("Daten gelöscht")
+                        ConnectionGuard.clearAccountData()
+                        clearDisplayedAccountData()
 
-                val request = Request.Builder()
-                    .url("$BASE_URL/deleteAcc")
-                    .post(formBody)
-                    .build()
-
-                val response =  client.newCall(request).execute()
-
-                runOnUiThread {
-                    when (response.code) {
-                        200 -> {
-                            Toast.makeText(this, "Daten gelöscht", Toast.LENGTH_SHORT).show()
-                            prefs.edit {
-                                putString("token", null)
-                                putInt("app_id", -1)
-                                putString("email", null)
-                                apply()
-                            }
-                            syncWithServer {
-                                loadCurrentSettings()
-                            }
+                        // Über ConnectionGuard, damit nicht parallel zur Hintergrundprüfung
+                        // zwei neue Konten angelegt werden
+                        if (ConnectionGuard.syncNow() == SyncResult.SUCCESS) {
+                            refreshIfAccountWasProvisioned()
                         }
-                        401 -> Toast.makeText(this, "Ungültige Anmeldedaten", Toast.LENGTH_SHORT).show()
-                        502 -> Toast.makeText(this, "Netzwerkfehler", Toast.LENGTH_SHORT).show()
-                        else -> Toast.makeText(this, "Fehler beim Löschen (Code: ${response.code})", Toast.LENGTH_SHORT).show()
                     }
+
+                    401 -> toast("Ungültige Anmeldedaten")
+                    502 -> toast("Netzwerkfehler")
+                    else -> toast("Fehler beim Entfernen (Code: $responseCode)")
                 }
             } catch (e: Exception) {
-                Log.e("SettingsActivity", e.stackTrace.toString())
-                runOnUiThread {
-                    Toast.makeText(this, "Netzwerkfehler", Toast.LENGTH_SHORT).show()
-                }
+                Log.e("SettingsActivity", "Fehler beim Löschen des Kontos", e)
+                toast("Netzwerkfehler")
             }
-        }.start()
+        }
+    }
+
+    /** Entfernt alle Kontodaten der gelöschten Daten aus der Anzeige. */
+    private fun clearDisplayedAccountData() {
+        memberRequestId++
+        findViewById<RecyclerView>(R.id.rvMembers).adapter = null
+        editTextEmail.text.clear()
+        editTextVerificationCode.text.clear()
+
+        // liest die geleerten Prefs: Status "Nicht verifiziert", Switch aus und deaktiviert
+        loadCurrentSettings()
+    }
+
+    private fun getAppVersionText(): String {
+        val info: PackageInfo = if (Build.VERSION.SDK_INT >= 33) {
+            packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0))
+        } else {
+            packageManager.getPackageInfo(packageName, 0)
+        }
+        val versionCode = PackageInfoCompat.getLongVersionCode(info)
+        return "Version ${info.versionName} (Build $versionCode)"
     }
 
     private fun isValidEmail(email: String): Boolean {
         return Patterns.EMAIL_ADDRESS.matcher(email).matches()
+    }
+
+    private fun toast(message: String) {
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
     }
 }

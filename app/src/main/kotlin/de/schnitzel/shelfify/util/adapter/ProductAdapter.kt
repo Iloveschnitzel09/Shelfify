@@ -3,7 +3,6 @@ package de.schnitzel.shelfify.util.adapter
 import android.annotation.SuppressLint
 import android.app.AlertDialog
 import android.graphics.Color
-import android.os.Build
 import android.text.InputType
 import android.util.Log
 import android.view.LayoutInflater
@@ -13,13 +12,17 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
-import androidx.annotation.RequiresApi
 import androidx.core.graphics.toColorInt
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.RecyclerView
 import de.schnitzel.shelfify.R
 import de.schnitzel.shelfify.api.ApiConfig.BASE_URL
 import de.schnitzel.shelfify.prefs
 import de.schnitzel.shelfify.util.Products
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -40,13 +43,35 @@ class ProductAdapter(private val productList: List<Products>) :
         return ViewHolder(view)
     }
 
-    @RequiresApi(Build.VERSION_CODES.O)
     @SuppressLint("SetTextI18n")
     override fun onBindViewHolder(holder: ViewHolder, position: Int) {
         val item = productList[position]
 
-        holder.tvProduktname.text = item.ean
+        holder.tvProduktname.text = item.name
         holder.tvMenge.text = "Menge: ${item.menge}"
+
+        holder.sectionProduct.setOnClickListener {
+            val ctx = holder.itemView.context
+            val input = EditText(ctx).apply {
+                inputType = InputType.TYPE_CLASS_TEXT
+                setText(item.name)
+                setSelection(text.length)
+            }
+
+            val dialog = AlertDialog.Builder(ctx)
+                .setTitle("Produkt umbenennen")
+                .setView(input)
+                .setPositiveButton("Umbenennen") { _, _ ->
+                    val newName = input.text.toString().trim()
+                    if (newName.isNotEmpty() && newName != item.name) {
+                        renameProduct(item, newName, holder)
+                    }
+                }
+                .setNegativeButton("Abbrechen", null)
+                .create()
+
+            dialog.show()
+        }
 
         try {
             val apiFormat = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
@@ -74,29 +99,6 @@ class ProductAdapter(private val productList: List<Products>) :
                 }
             }
 
-            holder.sectionProduct.setOnClickListener {
-                val ctx = holder.itemView.context
-                val input = EditText(ctx).apply {
-                    inputType = InputType.TYPE_CLASS_TEXT
-                    setText(item.ean)
-                    setSelection(text.length)
-                }
-
-                val dialog = AlertDialog.Builder(ctx)
-                    .setTitle("Produkt umbenennen")
-                    .setView(input)
-                    .setPositiveButton("Umbenennen") { _, _ ->
-                        val newName = input.text.toString().trim()
-                        if (newName.isNotEmpty() && newName != item.ean) {
-                            renameProduct(item.ean, newName, holder)
-                        }
-                    }
-                    .setNegativeButton("Abbrechen", null)
-                    .create()
-
-                dialog.show()
-            }
-
         } catch (e: Exception) {
             Log.e("ProductAdapter", e.message.toString())
             holder.tvAblaufdatum.text = "Ablauf: Unbekannt"
@@ -115,56 +117,50 @@ class ProductAdapter(private val productList: List<Products>) :
         val sectionProduct: LinearLayout = itemView.findViewById(R.id.sectionProduct)
     }
 
-    fun renameProduct(oldName: String, newName: String, holder: ViewHolder) {
-        Thread {
+    private fun renameProduct(item: Products, newName: String, holder: ViewHolder) {
+        val oldName = item.name
+        val ctx = holder.itemView.context
+        // Die Activity ist der LifecycleOwner, der Request wird beim Schließen abgebrochen
+        val scope = (ctx as? LifecycleOwner)?.lifecycleScope ?: return
+        val accessToken = prefs.getString("accessToken", "")
+
+        val renameFormBody = FormBody.Builder()
+            .add("oldName", oldName)
+            .add("newName", newName)
+            .build()
+
+        val renameRequest = Request.Builder()
+            .url("$BASE_URL/renameProduct")
+            .addHeader("Authorization", "Bearer $accessToken")
+            .put(renameFormBody)
+            .build()
+
+        scope.launch {
             try {
-                val token = prefs.getString("token", "null")
-                val id = prefs.getInt("app_id", -1)
+                val responseCode = withContext(Dispatchers.IO) {
+                    client.newCall(renameRequest).execute().use { response -> response.code }
+                }
 
-                val renameFormBody = FormBody.Builder()
-                    .add("oldName", oldName)
-                    .add("newName", newName)
-                    .add("id", id.toString())
-                    .add("token", token ?: "")
-                    .build()
+                when (responseCode) {
+                    200 -> {
+                        Toast.makeText(ctx, "Produkt erfolgreich umbenannt", Toast.LENGTH_SHORT).show()
 
-
-                val renameRequest = Request.Builder()
-                    .url("$BASE_URL/renameProduct")
-                    .post(renameFormBody)
-                    .build()
-
-                client.newCall(renameRequest).execute().use { response ->
-                    val ctx = holder.itemView.context
-                    holder.itemView.post {
-                        when (response.code) {
-                            200 -> {
-                                Toast.makeText(
-                                    ctx,
-                                    "Produkt erfolgreich umbenannt",
-                                    Toast.LENGTH_SHORT
-                                ).show()
-                                holder.tvProduktname.text = newName
-                            }
-
-                            409 -> Toast.makeText(
-                                ctx,
-                                "Produktname oder EAN existiert bereits",
-                                Toast.LENGTH_SHORT
-                            ).show()
-
-                            else -> Toast.makeText(
-                                ctx,
-                                "Fehler beim Umbenennen: ${response.code}",
-                                Toast.LENGTH_SHORT
-                            ).show()
-
-                        }
+                        // Modell aktualisieren, nicht nur den Holder: Die Zeilen werden beim Scrollen
+                        // aus dem Modell neu gebunden. Der Server benennt das Produkt um, also
+                        // auch alle Zeilen mit demselben Namen (andere Ablaufdaten).
+                        productList.filter { it.name == oldName }.forEach { it.name = newName }
+                        holder.tvProduktname.text = item.name
+                        notifyItemRangeChanged(0, productList.size)
                     }
+
+                    409 -> Toast.makeText(ctx, "Produktname oder EAN existiert bereits", Toast.LENGTH_SHORT).show()
+
+                    else -> Toast.makeText(ctx, "Fehler beim Umbenennen: $responseCode", Toast.LENGTH_SHORT).show()
                 }
             } catch (e: Exception) {
-                Log.e("ProductAdapter", e.stackTrace.toString())
+                Log.e("ProductAdapter", "Fehler beim Umbenennen", e)
+                Toast.makeText(ctx, "Fehler beim Umbenennen", Toast.LENGTH_SHORT).show()
             }
-        }.start()
+        }
     }
 }

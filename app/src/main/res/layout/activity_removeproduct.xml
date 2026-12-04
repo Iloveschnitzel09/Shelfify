@@ -15,7 +15,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginBottom="8dp"
-            android:text="Product Informationen"
+            android:text="@string/product_informationen"
             android:textColor="@color/teal_700"
             android:textSize="25dp" />
 
@@ -25,16 +25,27 @@
             android:layout_height="wrap_content"
             android:hint="EAN eingeben"
             android:inputType="number"
+            android:digits="0123456789"
             android:textColor="@color/teal_200"
             android:textColorHint="#AAAAAA"
             android:backgroundTint="@color/teal_200"
             android:layout_marginBottom="12dp"/>
+
+        <Button
+            android:id="@+id/btnScan"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="12dp"
+            android:backgroundTint="@color/teal_200"
+            android:text="EAN scannen"
+            android:textColor="@color/teal_700" />
 
         <EditText
             android:id="@+id/etName"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:hint="Produktname"
+            android:inputType="text"
             android:textColor="@color/teal_200"
             android:textColorHint="#AAAAAA"
             android:backgroundTint="@color/teal_200"
