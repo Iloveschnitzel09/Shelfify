@@ -24,6 +24,11 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.lang.ref.WeakReference
 import kotlin.time.Duration.Companion.milliseconds
+import androidx.core.content.edit
+
+interface AuthenticationRefreshListener {
+    fun onAuthenticationRefreshed()
+}
 
 /**
  * Prüft die Verbindung zum Shelfify-Server und sperrt die App über
@@ -75,6 +80,10 @@ object ConnectionGuard {
     var reconnectCount = 0
         private set
 
+    @Volatile
+    var accountProvisionCount = 0
+        private set
+
     fun init(application: Application) {
         app = application
         registerLifecycleCallbacks()
@@ -86,12 +95,39 @@ object ConnectionGuard {
      * damit nicht zwei parallele Syncs jeweils einen neuen Account anlegen.
      */
     suspend fun syncNow(): SyncResult = syncMutex.withLock {
-        val result = syncWithServer(app.getSharedPreferences("AppPrefs", Context.MODE_PRIVATE))
+        val prefs = app.getSharedPreferences("AppPrefs", Context.MODE_PRIVATE)
+        val previousAccessToken = prefs.getString("accessToken", null)
+        val result = syncWithServer(prefs)
         if (result == SyncResult.SUCCESS) {
             lastSuccessfulSync = SystemClock.elapsedRealtime()
             credentialsRejected = false
+            val currentAccessToken = prefs.getString("accessToken", null)
+            if (previousAccessToken.isNullOrBlank() && !currentAccessToken.isNullOrBlank()) {
+                accountProvisionCount++
+            }
+            if (!currentAccessToken.isNullOrBlank() && currentAccessToken != previousAccessToken) {
+                mainHandler.post {
+                    val activity = resumedActivity?.get()
+                    if (activity is AuthenticationRefreshListener &&
+                        !activity.isFinishing &&
+                        !activity.isDestroyed
+                    ) {
+                        activity.onAuthenticationRefreshed()
+                    }
+                }
+            }
         }
         result
+    }
+
+    /** Clears account state without racing a sync response that could restore its credentials. */
+    suspend fun clearAccountData() {
+        syncMutex.withLock {
+            app.getSharedPreferences("AppPrefs", Context.MODE_PRIVATE)
+                .edit {
+                    clear()
+                }
+        }
     }
 
     /** Wird vom Sperrscreen benutzt. Bei Erfolg laden die Activities ihre Daten neu. */

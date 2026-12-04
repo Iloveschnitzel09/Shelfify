@@ -28,6 +28,7 @@ import com.google.gson.Gson
 import de.schnitzel.shelfify.R
 import de.schnitzel.shelfify.api.ApiClient
 import de.schnitzel.shelfify.api.ApiConfig.BASE_URL
+import de.schnitzel.shelfify.api.AuthenticationRefreshListener
 import de.schnitzel.shelfify.api.ConnectionGuard
 import de.schnitzel.shelfify.api.SyncResult
 import de.schnitzel.shelfify.prefs
@@ -44,7 +45,7 @@ private data class GroupMembersResponse(
     val members: List<String>
 )
 
-class SettingsActivity : AppCompatActivity() {
+class SettingsActivity : AppCompatActivity(), AuthenticationRefreshListener {
     private lateinit var editTextEmail: EditText
     private lateinit var editTextVerificationCode: EditText
     private lateinit var tvVerificationStatus: TextView
@@ -66,10 +67,13 @@ class SettingsActivity : AppCompatActivity() {
 
     // Nummeriert die Anfragen des Benachrichtigungs-Switches: nur die neueste darf die Anzeige ändern
     private var notifyRequestId = 0
+    private var memberRequestId = 0
+    private var observedAccountProvisionCount = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_settings)
+        observedAccountProvisionCount = ConnectionGuard.accountProvisionCount
 
 
         editTextEmail = findViewById(R.id.etEmail)
@@ -189,6 +193,24 @@ class SettingsActivity : AppCompatActivity() {
 
         showMembers()
         findViewById<TextView>(R.id.textViewVersion).text = getAppVersionText()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshIfAccountWasProvisioned()
+    }
+
+    override fun onAuthenticationRefreshed() {
+        refreshIfAccountWasProvisioned()
+    }
+
+    private fun refreshIfAccountWasProvisioned() {
+        val provisionCount = ConnectionGuard.accountProvisionCount
+        if (provisionCount == observedAccountProvisionCount) return
+
+        observedAccountProvisionCount = provisionCount
+        loadCurrentSettings()
+        showMembers()
     }
 
     private fun getCode(): String? {
@@ -547,6 +569,7 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     private fun showMembers() {
+        val currentRequest = ++memberRequestId
         val accessToken = prefs.getString("accessToken", "")
         val request = Request.Builder()
             .url("$BASE_URL/groupMembers")
@@ -568,11 +591,15 @@ class SettingsActivity : AppCompatActivity() {
                     }
                 }
 
+                if (currentRequest != memberRequestId) return@launch
+
                 when {
                     data != null -> {
                         val rvMembers = findViewById<RecyclerView>(R.id.rvMembers)
                         rvMembers.layoutManager = LinearLayoutManager(this@SettingsActivity)
-                        rvMembers.adapter = MemberAdapter(data.members.toMutableList(), data.owner)
+                        rvMembers.adapter = MemberAdapter(data.members.toMutableList(), data.owner) {
+                            showMembers()
+                        }
                     }
 
                     code == 401 -> toast("Ungültige Anmeldedaten")
@@ -634,17 +661,13 @@ class SettingsActivity : AppCompatActivity() {
                 when (responseCode) {
                     200 -> {
                         toast("Daten gelöscht")
-                        prefs.edit {
-                            clear()
-                            apply()
-                        }
+                        ConnectionGuard.clearAccountData()
                         clearDisplayedAccountData()
 
                         // Über ConnectionGuard, damit nicht parallel zur Hintergrundprüfung
                         // zwei neue Konten angelegt werden
                         if (ConnectionGuard.syncNow() == SyncResult.SUCCESS) {
-                            loadCurrentSettings()
-                            showMembers()
+                            refreshIfAccountWasProvisioned()
                         }
                     }
 
@@ -661,6 +684,7 @@ class SettingsActivity : AppCompatActivity() {
 
     /** Entfernt alle Kontodaten der gelöschten Daten aus der Anzeige. */
     private fun clearDisplayedAccountData() {
+        memberRequestId++
         findViewById<RecyclerView>(R.id.rvMembers).adapter = null
         editTextEmail.text.clear()
         editTextVerificationCode.text.clear()

@@ -12,6 +12,7 @@ import androidx.recyclerview.widget.RecyclerView
 import de.schnitzel.shelfify.R
 import de.schnitzel.shelfify.api.ApiClient
 import de.schnitzel.shelfify.api.ApiConfig.BASE_URL
+import de.schnitzel.shelfify.api.AuthenticationRefreshListener
 import de.schnitzel.shelfify.api.ConnectionGuard
 import de.schnitzel.shelfify.api.productRequest
 import de.schnitzel.shelfify.util.Products
@@ -19,11 +20,12 @@ import de.schnitzel.shelfify.util.adapter.ProductAdapter
 import kotlinx.coroutines.launch
 import okhttp3.Request
 
-class ShowAllProductsActivity : AppCompatActivity() {
+class ShowAllProductsActivity : AppCompatActivity(), AuthenticationRefreshListener {
     private lateinit var recyclerView: RecyclerView
     private lateinit var prefs: SharedPreferences
 
     private var loadedProducts: List<Products> = emptyList()
+    private var submittedSearchTerm: String? = null
     private var loadedAtGeneration = -1
 
     // true nur, solange eine Anfrage läuft (eine leere Liste heißt nicht "lädt noch")
@@ -63,9 +65,8 @@ class ShowAllProductsActivity : AppCompatActivity() {
                 return@setOnClickListener
             }
 
-            val filteredList = loadedProducts.filter { product ->
-                product.name.lowercase().contains(searchTerm)
-            }
+            submittedSearchTerm = searchTerm
+            val filteredList = filterProducts(loadedProducts)
 
             // Auch eine leere Trefferliste setzen, damit keine veralteten Ergebnisse stehen bleiben
             recyclerView.adapter = ProductAdapter(filteredList)
@@ -80,6 +81,10 @@ class ShowAllProductsActivity : AppCompatActivity() {
         super.onResume()
         // Nach einem Verbindungsabbruch (Sperrscreen) die Liste neu laden
         if (loadedAtGeneration != ConnectionGuard.reconnectCount) loadProducts()
+    }
+
+    override fun onAuthenticationRefreshed() {
+        loadProducts()
     }
 
     private fun loadProducts() {
@@ -102,7 +107,7 @@ class ShowAllProductsActivity : AppCompatActivity() {
             loading = false
             if (result != null) {
                 loadedProducts = result
-                recyclerView.adapter = ProductAdapter(loadedProducts)
+                recyclerView.adapter = ProductAdapter(filterProducts(loadedProducts))
             } else {
                 loadFailed = true
                 loadedProducts = emptyList()
@@ -110,6 +115,13 @@ class ShowAllProductsActivity : AppCompatActivity() {
                 loadedAtGeneration = -1
                 toast("Fehler beim Laden der Produkte!")
             }
+        }
+    }
+
+    private fun filterProducts(products: List<Products>): List<Products> {
+        val searchTerm = submittedSearchTerm ?: return products
+        return products.filter { product ->
+            product.name.lowercase().contains(searchTerm)
         }
     }
 

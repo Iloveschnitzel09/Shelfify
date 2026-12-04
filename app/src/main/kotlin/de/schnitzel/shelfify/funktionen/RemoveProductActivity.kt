@@ -122,7 +122,7 @@ class RemoveProductActivity : AppCompatActivity() {
         val generation = ++lookupGeneration
         val accessToken = prefs.getString("accessToken", "")
 
-        val url = "$BASE_URL/lookupProductName?ean=$ean".toHttpUrl()
+        val url = "$BASE_URL/lookupProductName".toHttpUrl()
             .newBuilder()
             .addQueryParameter("ean", ean)
             .build()

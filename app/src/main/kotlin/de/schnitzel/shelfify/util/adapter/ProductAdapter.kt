@@ -50,6 +50,29 @@ class ProductAdapter(private val productList: List<Products>) :
         holder.tvProduktname.text = item.name
         holder.tvMenge.text = "Menge: ${item.menge}"
 
+        holder.sectionProduct.setOnClickListener {
+            val ctx = holder.itemView.context
+            val input = EditText(ctx).apply {
+                inputType = InputType.TYPE_CLASS_TEXT
+                setText(item.name)
+                setSelection(text.length)
+            }
+
+            val dialog = AlertDialog.Builder(ctx)
+                .setTitle("Produkt umbenennen")
+                .setView(input)
+                .setPositiveButton("Umbenennen") { _, _ ->
+                    val newName = input.text.toString().trim()
+                    if (newName.isNotEmpty() && newName != item.name) {
+                        renameProduct(item, newName, holder)
+                    }
+                }
+                .setNegativeButton("Abbrechen", null)
+                .create()
+
+            dialog.show()
+        }
+
         try {
             val apiFormat = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
             val displayFormat = SimpleDateFormat("dd.MM.yyyy", Locale.getDefault())
@@ -74,29 +97,6 @@ class ProductAdapter(private val productList: List<Products>) :
                 else -> {
                     holder.tvAblaufdatum.setTextColor("#FF03DAC5".toColorInt())
                 }
-            }
-
-            holder.sectionProduct.setOnClickListener {
-                val ctx = holder.itemView.context
-                val input = EditText(ctx).apply {
-                    inputType = InputType.TYPE_CLASS_TEXT
-                    setText(item.name)
-                    setSelection(text.length)
-                }
-
-                val dialog = AlertDialog.Builder(ctx)
-                    .setTitle("Produkt umbenennen")
-                    .setView(input)
-                    .setPositiveButton("Umbenennen") { _, _ ->
-                        val newName = input.text.toString().trim()
-                        if (newName.isNotEmpty() && newName != item.name) {
-                            renameProduct(item, newName, holder)
-                        }
-                    }
-                    .setNegativeButton("Abbrechen", null)
-                    .create()
-
-                dialog.show()
             }
 
         } catch (e: Exception) {
