@@ -32,6 +32,7 @@ import java.util.Locale
 class AddProductActivity : AppCompatActivity() {
 
     private lateinit var editTextEan: EditText
+    private lateinit var buttonScan: Button
     private lateinit var btnCheckEan: Button
     private lateinit var editTextProductName: EditText
     private lateinit var editTextDate: EditText
@@ -73,6 +74,7 @@ class AddProductActivity : AppCompatActivity() {
 
     private fun initViews() {
         editTextEan = findViewById(R.id.etEan)
+        buttonScan = findViewById(R.id.btnScan)
         btnCheckEan = findViewById(R.id.btnCheckEan)
         editTextProductName = findViewById(R.id.etName)
         editTextDate = findViewById(R.id.etDate)
@@ -83,6 +85,8 @@ class AddProductActivity : AppCompatActivity() {
     }
 
     private fun setupListeners() {
+        buttonScan.setOnClickListener { openScanner() }
+
         editTextDate.setOnClickListener { openCustomDatePicker() }
 
         // Ändert sich die EAN, gilt das Ergebnis der letzten Prüfung nicht mehr
