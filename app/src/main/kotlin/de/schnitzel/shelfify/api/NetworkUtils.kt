@@ -131,7 +131,7 @@ private fun parseAndSaveUserData(jsonStr: String?, prefs: SharedPreferences): Sy
             putInt("app_id", json.getInt("id"))
 
             // Optionale Felder mit Fallbacks
-            putString("email", json.optString("email", ""))
+            putString("email", json.optString("email", "null"))
             putBoolean("notify", json.optBoolean("notify", false))
             putBoolean("verify", json.optBoolean("verified", false))
             remove("token")

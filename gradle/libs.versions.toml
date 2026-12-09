@@ -14,7 +14,7 @@ cameraView = "1.7.0"
 cameraLifecycle = "1.7.0"
 playServicesMlkitBarcodeScanning = "18.3.1"
 camerax = "1.7.0"
-firebaseCrashlytics = "21.1.0"
+firebaseCrashlytics = "21.1.1"
 googleGmsGoogleServices = "4.6.0"
 googleFirebaseCrashlytics = "3.0.8"
 

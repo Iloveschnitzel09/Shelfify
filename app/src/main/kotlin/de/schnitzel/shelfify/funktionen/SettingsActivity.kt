@@ -68,6 +68,7 @@ class SettingsActivity : AppCompatActivity(), AuthenticationRefreshListener {
     private var notificationWriteInProgress = false
     private var pendingNotify: Boolean? = null
     private var memberRequestId = 0
+    private var memberGroupGeneration = 0
     private var observedAccountProvisionCount = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -216,7 +217,7 @@ class SettingsActivity : AppCompatActivity(), AuthenticationRefreshListener {
 
     private fun getCode(): String? {
         val code = etJoinCode.text.toString()
-        if (code.isEmpty() || code.length != 6) {
+        if (code.length != 6) {
             toast("Bitte gültigen Einladungscode eingeben")
             return null
         }
@@ -268,6 +269,7 @@ class SettingsActivity : AppCompatActivity(), AuthenticationRefreshListener {
 
     private fun requestVerificationCode(email: String) {
         val accessToken = prefs.getString("accessToken", "")
+        val requestedAccountId = prefs.getInt("app_id", -1)
         val body = FormBody.Builder()
             .add("email", email)
             .build()
@@ -285,6 +287,10 @@ class SettingsActivity : AppCompatActivity(), AuthenticationRefreshListener {
 
                 when (responseCode) {
                     200 -> {
+                        if (requestedAccountId == -1 ||
+                            prefs.getInt("app_id", -1) != requestedAccountId
+                        ) return@launch
+
                         toast("Verifizierungscode wurde gesendet")
                         prefs.edit {
                             putString("pendingEmail", email)
@@ -314,6 +320,7 @@ class SettingsActivity : AppCompatActivity(), AuthenticationRefreshListener {
 
     private fun verifyCode(code: String) {
         val accessToken = prefs.getString("accessToken", "")
+        val pendingEmail = prefs.getString("pendingEmail", null)?.takeIf { it.isNotBlank() }
         val body = FormBody.Builder()
             .add("code", code)
             .build()
@@ -332,7 +339,7 @@ class SettingsActivity : AppCompatActivity(), AuthenticationRefreshListener {
                 when (responseCode) {
                     200 -> {
                         // Ohne gespeicherte Adresse nichts als verifiziert markieren
-                        val verifiedEmail = prefs.getString("pendingEmail", null)?.takeIf { it.isNotBlank() } ?: return@launch
+                        val verifiedEmail = pendingEmail ?: return@launch
                         toast("E-Mail erfolgreich verifiziert")
                         prefs.edit {
                             putString("email", verifiedEmail)
@@ -487,8 +494,7 @@ class SettingsActivity : AppCompatActivity(), AuthenticationRefreshListener {
                 when (responseCode) {
                     200 -> {
                         toast("Beitritt erfolgreich!")
-                        invalidateMemberRequests()
-                        showMembers()
+                        refreshMembersAfterGroupChange()
                     }
 
                     401 -> toast("Token ungültig!")
@@ -562,8 +568,7 @@ class SettingsActivity : AppCompatActivity(), AuthenticationRefreshListener {
                     200 -> {
                         toast("Verlassen erfolgreich!")
                         // Danach gilt wieder die eigene Gruppe: Mitglieder neu laden
-                        invalidateMemberRequests()
-                        showMembers()
+                        refreshMembersAfterGroupChange()
                     }
 
                     400 -> toast("Ungültige Anfrage!")
@@ -607,9 +612,10 @@ class SettingsActivity : AppCompatActivity(), AuthenticationRefreshListener {
                 when {
                     data != null -> {
                         val rvMembers = findViewById<RecyclerView>(R.id.rvMembers)
+                        val groupGeneration = memberGroupGeneration
                         rvMembers.layoutManager = LinearLayoutManager(this@SettingsActivity)
-                        rvMembers.adapter = MemberAdapter(data.members.toMutableList(), data.owner) {
-                            showMembers()
+                        rvMembers.adapter = MemberAdapter(data.members.toMutableList(), data.owner) { email ->
+                            onMemberKicked(email, groupGeneration)
                         }
                     }
 
@@ -626,8 +632,23 @@ class SettingsActivity : AppCompatActivity(), AuthenticationRefreshListener {
         }
     }
 
+    private fun refreshMembersAfterGroupChange() {
+        invalidateMemberRequests()
+        findViewById<RecyclerView>(R.id.rvMembers).adapter = null
+        showMembers()
+    }
+
     private fun invalidateMemberRequests() {
         memberRequestId++
+        memberGroupGeneration++
+    }
+
+    private fun onMemberKicked(email: String, requestGroupGeneration: Int) {
+        if (requestGroupGeneration != memberGroupGeneration) return
+
+        (findViewById<RecyclerView>(R.id.rvMembers).adapter as? MemberAdapter)
+            ?.removeMember(email)
+        showMembers()
     }
 
     private fun deleteConfirmation() {

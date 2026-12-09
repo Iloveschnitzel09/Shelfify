@@ -14,7 +14,10 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.isVisible
 import androidx.core.widget.doAfterTextChanged
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import de.schnitzel.shelfify.R
 import de.schnitzel.shelfify.api.ApiClient
 import de.schnitzel.shelfify.api.ApiConfig.BASE_URL
@@ -23,7 +26,6 @@ import de.schnitzel.shelfify.prefs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import okhttp3.FormBody
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Request
 import java.util.Calendar
@@ -45,6 +47,7 @@ class AddProductActivity : AppCompatActivity() {
     private var checkedEan: String? = null
     private var lookupGeneration = 0
     private val client = ApiClient.client
+    private lateinit var addProductViewModel: AddProductViewModel
 
     private val barcodeLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -64,8 +67,10 @@ class AddProductActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_addproduct)
 
+        addProductViewModel = ViewModelProvider(this)[AddProductViewModel::class.java]
         initViews()
         setupListeners()
+        observeAddProductState()
 
         if (savedInstanceState == null) {
             startScannerOrFocus()
@@ -120,7 +125,29 @@ class AddProductActivity : AppCompatActivity() {
                 return@setOnClickListener
             }
 
-            addNewProduct(ean, name, datum, addEan, quantity)
+            addProductViewModel.addNewProduct(ean, name, datum, addEan, quantity)
+        }
+    }
+
+    private fun observeAddProductState() {
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                addProductViewModel.state.collect { state ->
+                    when (state) {
+                        AddProductViewModel.State.Idle -> buttonAddProduct.isEnabled = true
+                        AddProductViewModel.State.Submitting -> buttonAddProduct.isEnabled = false
+                        AddProductViewModel.State.Succeeded -> {
+                            toast("Produkt hinzugefügt")
+                            resetAndRestart()
+                            addProductViewModel.acknowledgeResult()
+                        }
+                        is AddProductViewModel.State.Failed -> {
+                            toast(state.message)
+                            addProductViewModel.acknowledgeResult()
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -267,92 +294,6 @@ class AddProductActivity : AppCompatActivity() {
             } catch (e: Exception) {
                 Log.e("AddProduct", "Fehler beim Abrufen der EAN", e)
                 toast("Fehler beim Abrufen")
-            }
-        }
-    }
-
-    private fun addNewProduct(
-        ean: String,
-        name: String,
-        datum: String,
-        add: Boolean,
-        quantity: String
-    ) {
-        val accessToken = prefs.getString("accessToken", "")
-
-        // Doppeltes Absenden verhindern
-        buttonAddProduct.isEnabled = false
-
-        lifecycleScope.launch {
-            try {
-                if (add) {
-                    val eanFormBody = FormBody.Builder()
-                        .add("ean", ean)
-                        .add("productName", name)
-                        .build()
-
-                    val eanRequest = Request.Builder()
-                        .url("$BASE_URL/addEan")
-                        .addHeader("Authorization", "Bearer $accessToken")
-                        .post(eanFormBody)
-                        .build()
-
-                    val (isSuccessful, eanCode) = withContext(Dispatchers.IO) {
-                        client.newCall(eanRequest).execute().use { response ->
-                            Pair(response.isSuccessful, response.code)
-                        }
-                    }
-
-                    if (!isSuccessful) {
-                        when (eanCode) {
-                            400 -> toast("Fehler beim EAN-Hinzufügen")
-
-                            409 -> toast("Name schon vorhanden")
-
-                            502 -> toast("Netzwerkfehler")
-
-                            else -> {
-                                toast("Unerwarteter EAN Fehler: $eanCode")
-                                Log.e("AddProduct", "Unerwarteter /addEan-Fehler, Code: $eanCode")
-                            }
-                        }
-                        return@launch
-                    }
-                }
-
-                val addProductBody = FormBody.Builder()
-                    .add("ean", ean)
-                    .add("ablaufdatum", datum)
-                    .add("quantity", quantity)
-                    .build()
-
-                val addProductRequest = Request.Builder()
-                    .url("$BASE_URL/addProduct")
-                    .addHeader("Authorization", "Bearer $accessToken")
-                    .post(addProductBody)
-                    .build()
-
-                val responseCode = withContext(Dispatchers.IO) {
-                    client.newCall(addProductRequest).execute().use { response ->
-                        response.code
-                    }
-                }
-
-                when (responseCode) {
-                    200 -> {
-                        toast("Produkt hinzugefügt")
-                        resetAndRestart()
-                    }
-
-                    409 -> toast("Produktname oder EAN existiert bereits")
-
-                    else -> toast("Fehler beim Hinzufügen (Code: $responseCode)")
-                }
-            } catch (e: Exception) {
-                Log.e("AddProduct", "Fehler beim Hinzufügen des Produkts", e)
-                toast("Fehler beim Hinzufügen")
-            } finally {
-                buttonAddProduct.isEnabled = true
             }
         }
     }

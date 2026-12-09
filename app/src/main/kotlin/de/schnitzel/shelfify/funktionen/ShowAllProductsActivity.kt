@@ -69,7 +69,7 @@ class ShowAllProductsActivity : AppCompatActivity(), AuthenticationRefreshListen
             val filteredList = filterProducts(loadedProducts)
 
             // Auch eine leere Trefferliste setzen, damit keine veralteten Ergebnisse stehen bleiben
-            recyclerView.adapter = ProductAdapter(filteredList)
+            displayProducts(filteredList)
 
             if (filteredList.isEmpty()) {
                 toast("Keine Produkte gefunden!")
@@ -107,11 +107,11 @@ class ShowAllProductsActivity : AppCompatActivity(), AuthenticationRefreshListen
             loading = false
             if (result != null) {
                 loadedProducts = result
-                recyclerView.adapter = ProductAdapter(filterProducts(loadedProducts))
+                displayProducts(filterProducts(loadedProducts))
             } else {
                 loadFailed = true
                 loadedProducts = emptyList()
-                recyclerView.adapter = ProductAdapter(emptyList())
+                displayProducts(emptyList())
                 loadedAtGeneration = -1
                 toast("Fehler beim Laden der Produkte!")
             }
@@ -123,6 +123,15 @@ class ShowAllProductsActivity : AppCompatActivity(), AuthenticationRefreshListen
         return products.filter { product ->
             product.name.lowercase().contains(searchTerm)
         }
+    }
+
+    private fun displayProducts(products: List<Products>) {
+        recyclerView.adapter = ProductAdapter(products, ::onProductRenamed)
+    }
+
+    private fun onProductRenamed(oldName: String, newName: String) {
+        loadedProducts.filter { it.name == oldName }.forEach { it.name = newName }
+        displayProducts(filterProducts(loadedProducts))
     }
 
     private fun toast(message: String) {

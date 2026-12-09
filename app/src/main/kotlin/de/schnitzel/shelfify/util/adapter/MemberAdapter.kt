@@ -24,7 +24,7 @@ import okhttp3.Request
 class MemberAdapter(
     private val members: MutableList<String>,
     private val isOwner: Boolean,
-    private val onMemberKicked: () -> Unit
+    private val onMemberKicked: (String) -> Unit
 ) : RecyclerView.Adapter<MemberAdapter.MemberViewHolder>() {
 
     class MemberViewHolder(view: View) : RecyclerView.ViewHolder(view) {
@@ -69,7 +69,7 @@ class MemberAdapter(
 
                 when (code) {
                     200 -> {
-                        onMemberKicked()
+                        onMemberKicked(email)
                         toast(context, "$email wurde entfernt")
                     }
                     401 -> toast(context, "Ungültige Anmeldedaten")
@@ -82,6 +82,14 @@ class MemberAdapter(
                 Log.e("MemberAdapter", "Fehler beim Entfernen", e)
                 toast(context, "Netzwerkfehler")
             }
+        }
+    }
+
+    fun removeMember(email: String) {
+        val index = members.indexOfFirst { it.equals(email, ignoreCase = true) }
+        if (index >= 0) {
+            members.removeAt(index)
+            notifyItemRemoved(index)
         }
     }
 

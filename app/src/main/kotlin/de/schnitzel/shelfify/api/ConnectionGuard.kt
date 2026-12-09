@@ -28,6 +28,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.lang.ref.WeakReference
 import androidx.core.content.edit
+import kotlinx.coroutines.NonCancellable
 import okhttp3.Request
 import kotlin.time.Duration.Companion.milliseconds
 
@@ -109,7 +110,7 @@ object ConnectionGuard {
     suspend fun syncNow(): SyncResult = syncMutex.withLock {
         val prefs = app.getSharedPreferences("AppPrefs", Context.MODE_PRIVATE)
         val previousAccessToken = prefs.getString("accessToken", null)
-        val result = syncWithServer(prefs)
+        val result = withContext(NonCancellable) { syncWithServer(prefs) }
         if (result == SyncResult.SUCCESS) {
             lastSuccessfulSync = SystemClock.elapsedRealtime()
             credentialsRejected = false
@@ -150,9 +151,11 @@ object ConnectionGuard {
         return scope.async {
             val result = try {
                 syncMutex.withLock {
+                    val accessToken = app.getSharedPreferences("AppPrefs", Context.MODE_PRIVATE)
+                        .getString("accessToken", "")
                     val request = Request.Builder()
                         .url("${ApiConfig.BASE_URL}/deleteAcc")
-                        .addHeader("Authorization", "******")
+                        .addHeader("Authorization", "Bearer $accessToken")
                         .delete()
                         .build()
                     val responseCode = withContext(Dispatchers.IO) {

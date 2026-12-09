@@ -17,6 +17,7 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.RecyclerView
 import de.schnitzel.shelfify.R
+import de.schnitzel.shelfify.api.ApiClient
 import de.schnitzel.shelfify.api.ApiConfig.BASE_URL
 import de.schnitzel.shelfify.prefs
 import de.schnitzel.shelfify.util.Products
@@ -24,7 +25,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.FormBody
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.text.SimpleDateFormat
 import java.time.LocalDate
@@ -32,10 +32,11 @@ import java.time.ZoneId
 import java.time.temporal.ChronoUnit
 import java.util.Locale
 
-class ProductAdapter(private val productList: List<Products>) :
+class ProductAdapter(
+    private val productList: List<Products>,
+    private val onProductRenamed: (oldName: String, newName: String) -> Unit
+) :
     RecyclerView.Adapter<ProductAdapter.ViewHolder>() {
-
-    private val client = OkHttpClient()
 
     override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): ViewHolder {
         val view =
@@ -138,19 +139,14 @@ class ProductAdapter(private val productList: List<Products>) :
         scope.launch {
             try {
                 val responseCode = withContext(Dispatchers.IO) {
-                    client.newCall(renameRequest).execute().use { response -> response.code }
+                    ApiClient.client.newCall(renameRequest).execute().use { response -> response.code }
                 }
 
                 when (responseCode) {
                     200 -> {
                         Toast.makeText(ctx, "Produkt erfolgreich umbenannt", Toast.LENGTH_SHORT).show()
 
-                        // Modell aktualisieren, nicht nur den Holder: Die Zeilen werden beim Scrollen
-                        // aus dem Modell neu gebunden. Der Server benennt das Produkt um, also
-                        // auch alle Zeilen mit demselben Namen (andere Ablaufdaten).
-                        productList.filter { it.name == oldName }.forEach { it.name = newName }
-                        holder.tvProduktname.text = item.name
-                        notifyItemRangeChanged(0, productList.size)
+                        onProductRenamed(oldName, newName)
                     }
 
                     409 -> Toast.makeText(ctx, "Produktname oder EAN existiert bereits", Toast.LENGTH_SHORT).show()
