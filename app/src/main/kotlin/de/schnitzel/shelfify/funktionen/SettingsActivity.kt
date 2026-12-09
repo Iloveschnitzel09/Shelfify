@@ -30,7 +30,7 @@ import de.schnitzel.shelfify.api.ApiClient
 import de.schnitzel.shelfify.api.ApiConfig.BASE_URL
 import de.schnitzel.shelfify.api.AuthenticationRefreshListener
 import de.schnitzel.shelfify.api.ConnectionGuard
-import de.schnitzel.shelfify.api.SyncResult
+import de.schnitzel.shelfify.api.AccountDeletionResult
 import de.schnitzel.shelfify.prefs
 import de.schnitzel.shelfify.util.adapter.MemberAdapter
 import de.schnitzel.shelfify.util.disableButton
@@ -65,8 +65,8 @@ class SettingsActivity : AppCompatActivity(), AuthenticationRefreshListener {
 
     private val client = ApiClient.client
 
-    // Nummeriert die Anfragen des Benachrichtigungs-Switches: nur die neueste darf die Anzeige ändern
-    private var notifyRequestId = 0
+    private var notificationWriteInProgress = false
+    private var pendingNotify: Boolean? = null
     private var memberRequestId = 0
     private var observedAccountProvisionCount = 0
 
@@ -209,6 +209,7 @@ class SettingsActivity : AppCompatActivity(), AuthenticationRefreshListener {
         if (provisionCount == observedAccountProvisionCount) return
 
         observedAccountProvisionCount = provisionCount
+        invalidateMemberRequests()
         loadCurrentSettings()
         showMembers()
     }
@@ -372,44 +373,52 @@ class SettingsActivity : AppCompatActivity(), AuthenticationRefreshListener {
             .post(body)
             .build()
 
-        val requestId = ++notifyRequestId
+        pendingNotify = notify
+        if (notificationWriteInProgress) return
 
+        notificationWriteInProgress = true
         lifecycleScope.launch {
-            try {
-                val responseCode = withContext(Dispatchers.IO) {
-                    client.newCall(request).execute().use { response -> response.code }
+            while (pendingNotify != null) {
+                val valueToWrite = pendingNotify ?: break
+                pendingNotify = null
+
+                val requestForValue = request.newBuilder()
+                    .post(
+                        FormBody.Builder()
+                            .add("notify", valueToWrite.toString())
+                            .build()
+                    )
+                    .build()
+
+                val responseCode = try {
+                    withContext(Dispatchers.IO) {
+                        client.newCall(requestForValue).execute().use { response -> response.code }
+                    }
+                } catch (e: Exception) {
+                    Log.e("SettingsActivity", "Fehler beim Speichern der Benachrichtigungseinstellung", e)
+                    null
                 }
 
-               val isLatest = requestId == notifyRequestId
-
-                when (responseCode) {
-                    200 -> {
-                        if (isLatest) {
-                            prefs.edit { putBoolean("notify", notify) }
-                            toast("Benachrichtigungseinstellungen gespeichert")
-                        }
+                if (responseCode == 200) {
+                    prefs.edit { putBoolean("notify", valueToWrite) }
+                    if (pendingNotify == valueToWrite) {
+                        pendingNotify = null
                     }
-
-                    else -> {
-                        if (isLatest) {
-                            toast(
-                                when (responseCode) {
-                                    401 -> "Ungültige Anmeldedaten"
-                                    502 -> "Netzwerkfehler"
-                                    else -> "Fehler beim Speichern der Einstellungen (Code: $responseCode)"
-                                }
-                            )
-                            restoreNotificationSwitch()
-                        }
+                    if (pendingNotify == null) {
+                        toast("Benachrichtigungseinstellungen gespeichert")
                     }
-                }
-            } catch (e: Exception) {
-                Log.e("SettingsActivity", e.stackTrace.contentToString())
-                if (requestId == notifyRequestId) {
-                    toast("Netzwerkfehler")
+                } else if (pendingNotify == null) {
+                    toast(
+                        when (responseCode) {
+                            null, 502 -> "Netzwerkfehler"
+                            401 -> "Ungültige Anmeldedaten"
+                            else -> "Fehler beim Speichern der Einstellungen (Code: $responseCode)"
+                        }
+                    )
                     restoreNotificationSwitch()
                 }
             }
+            notificationWriteInProgress = false
         }
     }
 
@@ -478,6 +487,7 @@ class SettingsActivity : AppCompatActivity(), AuthenticationRefreshListener {
                 when (responseCode) {
                     200 -> {
                         toast("Beitritt erfolgreich!")
+                        invalidateMemberRequests()
                         showMembers()
                     }
 
@@ -552,6 +562,7 @@ class SettingsActivity : AppCompatActivity(), AuthenticationRefreshListener {
                     200 -> {
                         toast("Verlassen erfolgreich!")
                         // Danach gilt wieder die eigene Gruppe: Mitglieder neu laden
+                        invalidateMemberRequests()
                         showMembers()
                     }
 
@@ -608,9 +619,15 @@ class SettingsActivity : AppCompatActivity(), AuthenticationRefreshListener {
                 }
             } catch (e: Exception) {
                 Log.e("SettingsActivity", "Fehler beim Laden der Mitglieder", e)
-                toast("Netzwerkfehler")
+                if (currentRequest == memberRequestId) {
+                    toast("Netzwerkfehler")
+                }
             }
         }
+    }
+
+    private fun invalidateMemberRequests() {
+        memberRequestId++
     }
 
     private fun deleteConfirmation() {
@@ -645,46 +662,31 @@ class SettingsActivity : AppCompatActivity(), AuthenticationRefreshListener {
     }
 
     private fun delete() {
-        val accessToken = prefs.getString("accessToken", "")
-        val request = Request.Builder()
-            .url("$BASE_URL/deleteAcc")
-            .addHeader("Authorization", "Bearer $accessToken")
-            .delete()
-            .build()
-
+        val deletion = ConnectionGuard.deleteAccount()
         lifecycleScope.launch {
-            try {
-                val responseCode = withContext(Dispatchers.IO) {
-                    client.newCall(request).execute().use { response -> response.code }
+            when (val result = deletion.await()) {
+                AccountDeletionResult.Success -> {
+                    toast("Daten gelöscht")
+                    clearDisplayedAccountData()
+                    refreshIfAccountWasProvisioned()
                 }
-
-                when (responseCode) {
-                    200 -> {
-                        toast("Daten gelöscht")
-                        ConnectionGuard.clearAccountData()
-                        clearDisplayedAccountData()
-
-                        // Über ConnectionGuard, damit nicht parallel zur Hintergrundprüfung
-                        // zwei neue Konten angelegt werden
-                        if (ConnectionGuard.syncNow() == SyncResult.SUCCESS) {
-                            refreshIfAccountWasProvisioned()
+                is AccountDeletionResult.Rejected -> {
+                    toast(
+                        when (result.responseCode) {
+                            401 -> "Ungültige Anmeldedaten"
+                            502 -> "Netzwerkfehler"
+                            else -> "Fehler beim Entfernen (Code: ${result.responseCode})"
                         }
-                    }
-
-                    401 -> toast("Ungültige Anmeldedaten")
-                    502 -> toast("Netzwerkfehler")
-                    else -> toast("Fehler beim Entfernen (Code: $responseCode)")
+                    )
                 }
-            } catch (e: Exception) {
-                Log.e("SettingsActivity", "Fehler beim Löschen des Kontos", e)
-                toast("Netzwerkfehler")
+                AccountDeletionResult.Unreachable -> toast("Netzwerkfehler")
             }
         }
     }
 
     /** Entfernt alle Kontodaten der gelöschten Daten aus der Anzeige. */
     private fun clearDisplayedAccountData() {
-        memberRequestId++
+        invalidateMemberRequests()
         findViewById<RecyclerView>(R.id.rvMembers).adapter = null
         editTextEmail.text.clear()
         editTextVerificationCode.text.clear()

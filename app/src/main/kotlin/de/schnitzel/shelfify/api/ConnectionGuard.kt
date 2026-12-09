@@ -13,18 +13,29 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
 import de.schnitzel.shelfify.funktionen.sub.NoConnectionActivity
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.lang.ref.WeakReference
-import kotlin.time.Duration.Companion.milliseconds
 import androidx.core.content.edit
+import okhttp3.Request
+import kotlin.time.Duration.Companion.milliseconds
+
+sealed class AccountDeletionResult {
+    object Success : AccountDeletionResult()
+    data class Rejected(val responseCode: Int) : AccountDeletionResult()
+    object Unreachable : AccountDeletionResult()
+}
 
 interface AuthenticationRefreshListener {
     fun onAuthenticationRefreshed()
@@ -57,6 +68,7 @@ object ConnectionGuard {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val syncMutex = Mutex()
     private lateinit var app: Application
+    private var accountDeletionJob: Deferred<AccountDeletionResult>? = null
 
     private var resumedActivity: WeakReference<Activity>? = null
     private var lockActivity: WeakReference<NoConnectionActivity>? = null
@@ -128,6 +140,47 @@ object ConnectionGuard {
                     clear()
                 }
         }
+
+    }
+
+    /** Deletes the account independently of any Activity lifecycle. */
+    fun deleteAccount(): Deferred<AccountDeletionResult> {
+        accountDeletionJob?.takeIf { it.isActive }?.let { return it }
+
+        return scope.async {
+            val result = try {
+                syncMutex.withLock {
+                    val request = Request.Builder()
+                        .url("${ApiConfig.BASE_URL}/deleteAcc")
+                        .addHeader("Authorization", "******")
+                        .delete()
+                        .build()
+                    val responseCode = withContext(Dispatchers.IO) {
+                        ApiClient.client.newCall(request).execute().use { response -> response.code }
+                    }
+
+                    if (responseCode != 200) {
+                        AccountDeletionResult.Rejected(responseCode)
+                    } else {
+                        app.getSharedPreferences("AppPrefs", Context.MODE_PRIVATE)
+                            .edit { clear() }
+                        AccountDeletionResult.Success
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e("ConnectionGuard", "Fehler beim Löschen des Kontos", e)
+                AccountDeletionResult.Unreachable
+            }
+
+            if (result == AccountDeletionResult.Success) {
+                try {
+                    syncNow()
+                } catch (e: Exception) {
+                    Log.e("ConnectionGuard", "Fehler beim erneuten Synchronisieren", e)
+                }
+            }
+            result
+        }.also { accountDeletionJob = it }
     }
 
     /** Wird vom Sperrscreen benutzt. Bei Erfolg laden die Activities ihre Daten neu. */
