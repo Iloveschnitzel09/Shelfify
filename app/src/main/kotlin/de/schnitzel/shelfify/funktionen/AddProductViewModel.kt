@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import de.schnitzel.shelfify.api.ApiClient
 import de.schnitzel.shelfify.api.ApiConfig.BASE_URL
+import de.schnitzel.shelfify.prefs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -57,7 +58,9 @@ class AddProductViewModel : ViewModel() {
         addEan: Boolean,
         quantity: String
     ): State {
+        val accessToken = prefs.getString("accessToken", "")
         if (addEan) {
+
             val eanFormBody = FormBody.Builder()
                 .add("ean", ean)
                 .add("productName", name)
@@ -65,7 +68,7 @@ class AddProductViewModel : ViewModel() {
 
             val eanRequest = Request.Builder()
                 .url("$BASE_URL/addEan")
-                .addHeader("Authorization", "******")
+                .addHeader("Authorization", "Bearer $accessToken")
                 .post(eanFormBody)
                 .build()
 
@@ -97,7 +100,7 @@ class AddProductViewModel : ViewModel() {
 
         val addProductRequest = Request.Builder()
             .url("$BASE_URL/addProduct")
-            .addHeader("Authorization", "******")
+            .addHeader("Authorization", "Bearer $accessToken")
             .post(addProductBody)
             .build()
 

@@ -202,7 +202,11 @@ class SettingsActivity : AppCompatActivity(), AuthenticationRefreshListener {
     }
 
     override fun onAuthenticationRefreshed() {
-        refreshIfAccountWasProvisioned()
+        if (ConnectionGuard.accountProvisionCount == observedAccountProvisionCount) {
+            showMembers()
+        } else {
+            refreshIfAccountWasProvisioned()
+        }
     }
 
     private fun refreshIfAccountWasProvisioned() {

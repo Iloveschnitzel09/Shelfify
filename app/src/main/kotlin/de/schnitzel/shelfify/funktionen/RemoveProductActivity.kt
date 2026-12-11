@@ -15,6 +15,7 @@ import de.schnitzel.shelfify.api.ApiClient
 import de.schnitzel.shelfify.api.ApiConfig.BASE_URL
 import de.schnitzel.shelfify.funktionen.sub.BarcodeScannerActivity
 import de.schnitzel.shelfify.prefs
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -195,6 +196,8 @@ class RemoveProductActivity : AppCompatActivity() {
                     502 -> toast("Netzwerkfehler")
                     else -> toast("Fehler beim Entfernen (Code: $responseCode)")
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.e("RemoveProduct", "Fehler beim Entfernen des Produkts", e)
                 toast("Fehler beim Entfernen")
